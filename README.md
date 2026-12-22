@@ -1,1 +1,112 @@
 # silicore
+
+**A deterministic, OS-style runtime for AI agents: heterogeneous model cores, tiered context memory, and MCP as the system bus.**
+
+> Stop using a $15/M-token reasoning model as a glorified task scheduler.
+
+---
+
+## The Problem
+
+Most modern AI agent frameworks rely on a **Manager-LLM pattern**: one large, expensive model plans the work, spawns sub-agents, routes messages, and merges results. At scale, this breaks down:
+
+* **Routing Overhead:** Every scheduling decision burns tokens and adds seconds of latency.
+* **Context Bloat:** Passing full conversation histories between agents degrades reasoning quality and explodes costs.
+* **Head-of-Line Blocking:** A single slow tool call stalls the entire workflow instead of yielding execution to other ready tasks.
+* **Race Conditions:** Parallel sub-agents frequently overwrite shared state with no coherence guarantees.
+
+## The Solution: Hardware-Inspired Orchestration
+
+`silicore` separates **control** from **cognition**. Inspired by modern multi-core CPU architectures and OS kernels, it replaces the "manager LLM" with a lightweight, deterministic scheduler that manages heterogeneous LLM workers ("cores") and external MCP tools ("peripherals").
+
+### Architecture
+
+```mermaid
+flowchart TD
+    User([Incoming Goal / Job]) --> Decomposer[One-Shot DAG Planner]
+    Decomposer --> RunQueue[(OS Run Queue / Priority Streams)]
+
+    subgraph Kernel [Deterministic Kernel Daemon]
+        RunQueue --> Scheduler{OS Scheduler<br/>Zero-Token Routing}
+        Scheduler -->|High Complexity| Core1
+        Scheduler -->|Fast / Routine| Core2
+        Scheduler -->|Tool / I/O| Core3
+    end
+
+    subgraph Cores [Heterogeneous Model Cores]
+        Core1[Core 1: Heavy Reasoning Model<br/>L1 Private Context]
+        Core2[Core 2: Fast/Cheap Model<br/>L1 Private Context]
+        Core3[Core 3: Local / Specialized Model<br/>L1 Private Context]
+    end
+
+    subgraph Memory [Tiered Memory & Coherence]
+        L3[(L3 Shared Cache<br/>Redis Versioned State)]
+        RAM[(Main Memory / RAM<br/>PostgreSQL + pgvector)]
+    end
+
+    subgraph Bus [System / I/O Bus — MCP]
+        MCP1[MCP: Filesystem]
+        MCP2[MCP: Database / API]
+        MCP3[MCP: Web / Search]
+    end
+
+    Core1 <-->|Read/Write Slice| L3
+    Core2 <-->|Read/Write Slice| L3
+    Core3 <-->|Read/Write Slice| L3
+    L3 <-->|Page In / Out| RAM
+
+    Core1 -.->|Async I/O Suspend| Bus
+    Core2 -.->|Async I/O Suspend| Bus
+    Core3 -.->|Async I/O Suspend| Bus
+```
+
+### Hardware-to-AI Mapping
+
+| CPU / OS Concept | `silicore` Equivalent | Role in the Runtime |
+| :--- | :--- | :--- |
+| **OS Scheduler** | **Deterministic Control Plane** | Routes tasks in milliseconds with zero token cost; enforces priority, retries, and fairness. |
+| **CPU Cores** | **Heterogeneous AI Agents** | Like ARM `big.LITTLE`: routes trivial tasks to fast/cheap models and hard tasks to reasoning models. |
+| **Threads (SMT)** | **Concurrent Sub-tasks** | When a sub-task stalls waiting on an MCP tool call, the core immediately executes another ready task. |
+| **L1 / L2 Cache** | **Agent Context Window** | Fast, private, strictly size-limited working memory containing only the exact slice needed for the active step. |
+| **L3 Cache / RAM** | **Shared State Store** | Versioned key-value and vector memory so parallel agents never corrupt or overwrite each other's artifacts. |
+| **System / I/O Bus** | **MCP Servers** | Standardized peripheral bus with kernel-level rate limiting, timeouts, and permission boundaries. |
+
+---
+
+## Core Design Principles
+
+1. **Zero-Token Scheduling:** An LLM is used *once* to decompose an ambiguous goal into a structured task DAG. Every dispatch, retry, and fallback after that is 100% deterministic code.
+2. **Strict Context Isolation:** Agents never inherit raw parent chat histories. They read versioned state slices from L3 and write structured outputs back.
+3. **Non-Blocking I/O:** Slow MCP tool calls suspend the active thread and free the worker core for other queued tasks.
+4. **Optimistic State Coherence:** Every shared artifact carries a version number, preventing parallel agents from silently clobbering each other's work.
+
+---
+
+## Target Stack
+
+| Layer | Technology | Responsibility |
+| :--- | :--- | :--- |
+| **Kernel & Scheduler** | **Rust** (`tokio`, `axum`) | Low-overhead async daemon with deterministic task dispatch and I/O suspension. |
+| **Run Queue & L3 Cache** | **Redis** (Streams + Hashes) | Sub-millisecond priority queuing and optimistic versioned state (`WATCH` / version keys). |
+| **Main Memory (RAM)** | **PostgreSQL** (`pgvector`) | Durable task DAG persistence, artifact storage, and semantic memory paging. |
+| **Peripheral Bus** | **MCP** (JSON-RPC) | Standardized tool execution layer with centralized rate limits, timeouts, and permissions. |
+| **Observability UI** | **Vue 3 + TypeScript** | Real-time "Task Manager" showing active model cores, stalled threads, and L1/L3 cache hit rates. |
+
+---
+
+## Roadmap
+
+- [ ] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
+- [ ] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
+- [ ] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, and async MCP peripheral execution with thread suspension.
+- [ ] **v0.4 — Benchmarks & Live Demo:** Side-by-side latency, token-cost, and concurrency benchmarks against standard Manager-LLM loops, plus a live "Task Manager" observability UI.
+
+---
+
+## Contributing
+
+This project is in active early design (`v0.1`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
+
+## License
+
+Licensed under the [MIT License](LICENSE) — Copyright (c) 2026 Ruslan Bazavluk.

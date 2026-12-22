@@ -1,0 +1,221 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/silicore/silicore/schemas/task-dag.schema.json",
+    "title": "SilicoreTaskDAG",
+    "description": "Compiled execution graph admitted by the silicore deterministic kernel.",
+    "type": "object",
+    "required": [
+        "job_id",
+        "goal",
+        "global_budget",
+        "nodes"
+    ],
+    "additionalProperties": false,
+    "properties": {
+        "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Globally unique job identifier (UUIDv7 recommended for time-ordering)."
+        },
+        "goal": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Original natural-language objective compiled into this DAG."
+        },
+        "initial_context": {
+            "type": "object",
+            "description": "Optional pre-seeded L3 key-value artifacts available to root nodes at version 1.",
+            "propertyNames": {
+                "pattern": "^[a-z0-9_.:-]+$"
+            },
+            "additionalProperties": {
+                "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "object",
+                    "array"
+                ]
+            },
+            "default": {}
+        },
+        "global_budget": {
+            "type": "object",
+            "required": [
+                "max_tokens",
+                "max_wall_time_ms",
+                "max_cost_usd"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "max_tokens": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "description": "Hard ceiling on cumulative prompt + completion tokens across all nodes."
+                },
+                "max_wall_time_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "description": "Maximum end-to-end wall-clock runtime before the kernel cancels remaining tasks."
+                },
+                "max_cost_usd": {
+                    "type": "number",
+                    "minimum": 0.001,
+                    "description": "Hard USD spend limit across heterogeneous model cores."
+                }
+            }
+        },
+        "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "$ref": "#/$defs/TaskNode"
+            }
+        }
+    },
+    "$defs": {
+        "CapabilityClass": {
+            "type": "string",
+            "enum": [
+                "reasoning",
+                "fast_extract",
+                "code_gen",
+                "mcp_io",
+                "local_embed"
+            ],
+            "description": "Target heterogeneous core pool required to execute a task."
+        },
+        "MemorySliceRef": {
+            "type": "object",
+            "required": [
+                "key",
+                "max_tokens"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_.:-]+$",
+                    "description": "Logical artifact key in L3/RAM."
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "minimum": 64,
+                    "description": "Hard L1 context injection cap for this slice."
+                },
+                "required": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "If true, L1 assembly fails if the key is missing from L3 and RAM."
+                }
+            }
+        },
+        "RetryPolicy": {
+            "type": "object",
+            "required": [
+                "max_attempts",
+                "backoff_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "max_attempts": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10
+                },
+                "backoff_ms": {
+                    "type": "integer",
+                    "minimum": 50
+                },
+                "escalate_capability": {
+                    "$ref": "#/$defs/CapabilityClass",
+                    "description": "Optional stronger core class to promote this task to after repeated failures."
+                }
+            }
+        },
+        "TaskNode": {
+            "type": "object",
+            "required": [
+                "id",
+                "capability",
+                "priority",
+                "depends_on",
+                "instruction",
+                "memory_reads",
+                "memory_writes",
+                "timeout_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]+$",
+                    "description": "Unique node identifier within the job DAG."
+                },
+                "capability": {
+                    "$ref": "#/$defs/CapabilityClass"
+                },
+                "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255,
+                    "default": 100,
+                    "description": "Base scheduling priority (0 = lowest, 255 = highest)."
+                },
+                "depends_on": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_-]+$"
+                    },
+                    "uniqueItems": true,
+                    "description": "Upstream TaskNode IDs that must reach COMPLETED before this node becomes READY."
+                },
+                "instruction": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Focused, self-contained directive injected into the worker core's L1 buffer."
+                },
+                "memory_reads": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/MemorySliceRef"
+                    },
+                    "description": "Bounded L3/RAM slices paged into L1 prior to inference."
+                },
+                "memory_writes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_.:-]+$"
+                    },
+                    "uniqueItems": true,
+                    "description": "Artifact keys committed atomically via CAS to L3 upon completion."
+                },
+                "mcp_permissions": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-]+:[a-z0-9_*-]+$"
+                    },
+                    "uniqueItems": true,
+                    "default": [],
+                    "description": "Allowlisted MCP peripheral calls in server:tool format."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "default": 30000,
+                    "description": "Per-attempt execution timeout before transitioning to RETRY_WAIT."
+                },
+                "retry_policy": {
+                    "$ref": "#/$defs/RetryPolicy",
+                    "default": {
+                        "max_attempts": 2,
+                        "backoff_ms": 500
+                    }
+                }
+            }
+        }
+    }
+}
