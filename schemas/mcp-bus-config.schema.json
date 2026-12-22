@@ -1,0 +1,286 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/silicore/silicore/schemas/mcp-bus-config.schema.json",
+    "title": "SilicoreMcpBusConfig",
+    "description": "Manifest validating MCP peripheral servers, transports, rate limits, and circuit breakers loaded by the silicore kernel.",
+    "type": "object",
+    "required": [
+        "servers"
+    ],
+    "additionalProperties": false,
+    "properties": {
+        "bus_defaults": {
+            "$ref": "#/$defs/BusDefaults"
+        },
+        "servers": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Registered MCP peripheral definitions. Each server_id must be unique within the manifest.",
+            "items": {
+                "$ref": "#/$defs/McpServerConfig"
+            }
+        }
+    },
+    "$defs": {
+        "SecretRef": {
+            "type": "string",
+            "pattern": "^(env|file|vault):[A-Za-z0-9_./-]+$",
+            "description": "Kernel-resolved secret pointer (e.g., env:SILICORE_OSV_MCP_HEADERS). Raw credentials are forbidden in manifests."
+        },
+        "BusDefaults": {
+            "type": "object",
+            "description": "Optional kernel-wide I/O bus safeguards applied across all SUSPENDED_IO tasks.",
+            "additionalProperties": false,
+            "properties": {
+                "max_io_rounds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "default": 8,
+                    "description": "Maximum sequential SUSPENDED_IO tool rounds permitted per task attempt."
+                },
+                "spill_preview_bytes": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 16384,
+                    "default": 4096,
+                    "description": "Byte cap for inline previews when an oversized MCP payload spills to L3/RAM."
+                }
+            }
+        },
+        "McpServerConfig": {
+            "type": "object",
+            "required": [
+                "server_id",
+                "transport",
+                "limits",
+                "circuit_breaker"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "server_id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$",
+                    "description": "Unique peripheral identifier referenced in task mcp_permissions and tool_calls."
+                },
+                "transport": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/StdioTransport"
+                        },
+                        {
+                            "$ref": "#/$defs/SseTransport"
+                        }
+                    ]
+                },
+                "limits": {
+                    "$ref": "#/$defs/PeripheralLimits"
+                },
+                "circuit_breaker": {
+                    "$ref": "#/$defs/CircuitBreakerConfig"
+                },
+                "tool_policies": {
+                    "type": "object",
+                    "description": "Optional per-tool overrides for wildcard exclusion and custom timeouts.",
+                    "propertyNames": {
+                        "pattern": "^[a-z0-9_-]+$"
+                    },
+                    "additionalProperties": {
+                        "$ref": "#/$defs/ToolPolicy"
+                    },
+                    "default": {}
+                }
+            }
+        },
+        "StdioTransport": {
+            "type": "object",
+            "description": "Local supervised subprocess communicating via newline-delimited JSON-RPC 2.0 over stdin/stdout.",
+            "required": [
+                "type",
+                "command"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "stdio"
+                },
+                "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Absolute path or executable name of the MCP server binary."
+                },
+                "args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "default": [],
+                    "description": "Command-line arguments passed to the subprocess."
+                },
+                "env_allowlist": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                    },
+                    "uniqueItems": true,
+                    "default": [],
+                    "description": "Kernel environment variable names explicitly forwarded to the scrubbed child process."
+                },
+                "env_secret_refs": {
+                    "type": "object",
+                    "description": "Optional map of child environment variable names to kernel-resolved secret references.",
+                    "propertyNames": {
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                    },
+                    "additionalProperties": {
+                        "$ref": "#/$defs/SecretRef"
+                    },
+                    "default": {}
+                },
+                "working_dir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Working directory enforced for the spawned subprocess."
+                },
+                "shutdown_grace_ms": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 30000,
+                    "default": 3000,
+                    "description": "Wait window between SIGTERM and SIGKILL during graceful drain or teardown."
+                }
+            }
+        },
+        "SseTransport": {
+            "type": "object",
+            "description": "Remote MCP server using HTTP Server-Sent Events for downlink frames and HTTP POST for uplink JSON-RPC.",
+            "required": [
+                "type",
+                "endpoint_url",
+                "connect_timeout_ms",
+                "heartbeat_timeout_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "sse"
+                },
+                "endpoint_url": {
+                    "type": "string",
+                    "format": "uri",
+                    "pattern": "^https?://",
+                    "description": "Initial SSE handshake URL returning the session POST endpoint."
+                },
+                "headers_secret_ref": {
+                    "$ref": "#/$defs/SecretRef",
+                    "description": "Secret reference resolving to a JSON map of auth headers injected strictly at the kernel boundary."
+                },
+                "connect_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 250,
+                    "maximum": 30000,
+                    "default": 3000,
+                    "description": "Maximum time allowed to establish the SSE stream and complete JSON-RPC initialize."
+                },
+                "heartbeat_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 300000,
+                    "default": 30000,
+                    "description": "Maximum silence window before treating the SSE stream as half-open and reconnecting."
+                }
+            }
+        },
+        "PeripheralLimits": {
+            "type": "object",
+            "description": "Per-server concurrency semaphore, token bucket rate limit, and payload bounds.",
+            "required": [
+                "max_concurrent_calls",
+                "requests_per_second",
+                "burst",
+                "default_timeout_ms",
+                "max_response_bytes"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "max_concurrent_calls": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1024,
+                    "description": "Capacity of the kernel's per-server in-flight concurrency semaphore."
+                },
+                "requests_per_second": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Sustained refill rate for the distributed Redis Lua token bucket."
+                },
+                "burst": {
+                    "type": "number",
+                    "minimum": 1,
+                    "description": "Maximum token bucket capacity permitting short parallel fan-out spikes."
+                },
+                "default_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 300000,
+                    "description": "Default per-call timeout before aborting an in-flight tools/call request."
+                },
+                "max_response_bytes": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 10485760,
+                    "description": "Payload size threshold above which responses spill to L3/RAM under sys.mcp_spill.*"
+                }
+            }
+        },
+        "CircuitBreakerConfig": {
+            "type": "object",
+            "description": "Sliding-window failure thresholds protecting the scheduler from degraded peripherals.",
+            "required": [
+                "failure_threshold",
+                "window_ms",
+                "cooldown_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "failure_threshold": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "description": "Number of transport or timeout faults within window_ms required to open the circuit."
+                },
+                "window_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 600000,
+                    "description": "Rolling observation window in milliseconds for counting peripheral faults."
+                },
+                "cooldown_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 600000,
+                    "description": "Duration in CIRCUIT_OPEN before permitting a single HALF_OPEN probe call."
+                }
+            }
+        },
+        "ToolPolicy": {
+            "type": "object",
+            "description": "Fine-grained security and timing overrides for an individual MCP tool.",
+            "additionalProperties": false,
+            "properties": {
+                "requires_explicit_grant": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "If true, server:* wildcards cannot unlock this tool; tasks must list server:tool explicitly."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 300000,
+                    "description": "Optional per-tool timeout overriding limits.default_timeout_ms."
+                }
+            }
+        }
+    }
+}

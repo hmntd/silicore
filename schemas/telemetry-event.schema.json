@@ -1,0 +1,535 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/silicore/silicore/schemas/telemetry-event.schema.json",
+    "title": "KernelTelemetryEvent",
+    "description": "Immutable kernel telemetry event emitted to Redis Streams, SSE observers, and OTLP exporters.",
+    "type": "object",
+    "required": [
+        "event_id",
+        "seq_id",
+        "timestamp_ms",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "job_id",
+        "task_id",
+        "worker_id",
+        "category",
+        "event_type",
+        "severity",
+        "payload"
+    ],
+    "additionalProperties": false,
+    "properties": {
+        "event_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Globally unique event identifier (UUIDv7 recommended)."
+        },
+        "seq_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Monotonic kernel sequence number used for SSE snapshot/delta ordering."
+        },
+        "timestamp_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix epoch timestamp in milliseconds when the event was emitted."
+        },
+        "trace_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "W3C Trace Context 16-byte lowercase hex trace identifier."
+        },
+        "span_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "W3C Trace Context 8-byte lowercase hex span identifier."
+        },
+        "parent_span_id": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Parent span identifier, or null for root job/daemon spans."
+        },
+        "job_id": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "format": "uuid",
+            "description": "Associated DAG job identifier, or null for global core/peripheral events."
+        },
+        "task_id": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "description": "Associated TaskNode identifier, or null for job-level or global events."
+        },
+        "worker_id": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "format": "uuid",
+            "description": "Associated worker core identifier, or null when no core holds the task."
+        },
+        "category": {
+            "type": "string",
+            "enum": [
+                "JOB",
+                "SCHEDULER",
+                "CORE",
+                "MEMORY",
+                "MCP_BUS",
+                "SECURITY"
+            ]
+        },
+        "event_type": {
+            "type": "string",
+            "enum": [
+                "JOB_ADMITTED",
+                "JOB_COMPLETED",
+                "JOB_FAILED",
+                "JOB_BUDGET_ABORTED",
+                "TASK_STATE_CHANGED",
+                "TASK_DISPATCHED",
+                "TASK_ESCALATED",
+                "CORE_REGISTERED",
+                "CORE_HEARTBEAT_SUMMARY",
+                "CORE_DRAINING",
+                "CORE_EVICTED",
+                "L1_ASSEMBLED",
+                "L3_CAS_COMMITTED",
+                "L3_CAS_CONFLICT",
+                "RAM_PAGED_OUT",
+                "RAM_PAGED_IN",
+                "MCP_CALL_STARTED",
+                "MCP_CALL_COMPLETED",
+                "MCP_RATE_LIMITED",
+                "MCP_CIRCUIT_TRANSITION",
+                "MCP_RESPONSE_SPILLED",
+                "MCP_PERMISSION_DENIED",
+                "MCP_SCHEMA_REJECTED",
+                "BUDGET_THRESHOLD_WARNING"
+            ]
+        },
+        "severity": {
+            "type": "string",
+            "enum": [
+                "DEBUG",
+                "INFO",
+                "WARN",
+                "ERROR",
+                "CRITICAL"
+            ]
+        },
+        "payload": {
+            "type": "object",
+            "description": "Structured, secret-free metadata scoped to the event category."
+        }
+    },
+    "allOf": [
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "JOB"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "JOB_ADMITTED",
+                            "JOB_COMPLETED",
+                            "JOB_FAILED",
+                            "JOB_BUDGET_ABORTED"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/JobPayload"
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "SCHEDULER"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "TASK_STATE_CHANGED",
+                            "TASK_DISPATCHED",
+                            "TASK_ESCALATED"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/SchedulerPayload"
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "CORE"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "CORE_REGISTERED",
+                            "CORE_HEARTBEAT_SUMMARY",
+                            "CORE_DRAINING",
+                            "CORE_EVICTED"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/CorePayload"
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "MEMORY"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "L1_ASSEMBLED",
+                            "L3_CAS_COMMITTED",
+                            "L3_CAS_CONFLICT",
+                            "RAM_PAGED_OUT",
+                            "RAM_PAGED_IN"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/MemoryPayload"
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "MCP_BUS"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "MCP_CALL_STARTED",
+                            "MCP_CALL_COMPLETED",
+                            "MCP_RATE_LIMITED",
+                            "MCP_CIRCUIT_TRANSITION",
+                            "MCP_RESPONSE_SPILLED"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/McpBusPayload"
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "category": {
+                        "const": "SECURITY"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "event_type": {
+                        "enum": [
+                            "MCP_PERMISSION_DENIED",
+                            "MCP_SCHEMA_REJECTED",
+                            "BUDGET_THRESHOLD_WARNING"
+                        ]
+                    },
+                    "payload": {
+                        "$ref": "#/$defs/SecurityPayload"
+                    }
+                }
+            }
+        }
+    ],
+    "$defs": {
+        "CapabilityClass": {
+            "type": "string",
+            "enum": [
+                "reasoning",
+                "fast_extract",
+                "code_gen",
+                "mcp_io",
+                "local_embed"
+            ]
+        },
+        "TaskState": {
+            "type": "string",
+            "enum": [
+                "PENDING",
+                "READY",
+                "RUNNING",
+                "SUSPENDED_IO",
+                "RETRY_WAIT",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED"
+            ]
+        },
+        "MemoryTier": {
+            "type": "string",
+            "enum": [
+                "L1",
+                "L3",
+                "RAM"
+            ]
+        },
+        "CircuitState": {
+            "type": "string",
+            "enum": [
+                "DISCONNECTED",
+                "INITIALIZING",
+                "READY",
+                "DEGRADED",
+                "CIRCUIT_OPEN",
+                "HALF_OPEN",
+                "BACKOFF",
+                "DRAINING",
+                "STOPPED"
+            ]
+        },
+        "JobPayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "node_count": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "tokens_used": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "cost_usd": {
+                    "type": "number",
+                    "minimum": 0
+                },
+                "wall_time_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "abort_reason": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                }
+            }
+        },
+        "SchedulerPayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "from_state": {
+                    "$ref": "#/$defs/TaskState"
+                },
+                "to_state": {
+                    "$ref": "#/$defs/TaskState"
+                },
+                "capability": {
+                    "$ref": "#/$defs/CapabilityClass"
+                },
+                "escalated_to": {
+                    "$ref": "#/$defs/CapabilityClass"
+                },
+                "attempt": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "queue_wait_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "affinity_hit": {
+                    "type": "boolean"
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1
+                },
+                "pending_call_count": {
+                    "type": "integer",
+                    "minimum": 0
+                }
+            }
+        },
+        "CorePayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "capability": {
+                    "$ref": "#/$defs/CapabilityClass"
+                },
+                "provider": {
+                    "type": "string",
+                    "minLength": 1
+                },
+                "model_id": {
+                    "type": "string",
+                    "minLength": 1
+                },
+                "active_threads": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "max_threads": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "avg_ttft_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "upstream_error_rate_1m": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                },
+                "orphaned_tasks": {
+                    "type": "integer",
+                    "minimum": 0
+                }
+            }
+        },
+        "MemoryPayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_.:-]+$"
+                },
+                "expected_version": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "actual_version": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "token_count": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "truncated_tokens": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "byte_size": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "tier": {
+                    "$ref": "#/$defs/MemoryTier"
+                }
+            }
+        },
+        "McpBusPayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "server_id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$"
+                },
+                "tool": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$"
+                },
+                "call_id": {
+                    "type": "string",
+                    "minLength": 1
+                },
+                "latency_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                },
+                "from_circuit_state": {
+                    "$ref": "#/$defs/CircuitState"
+                },
+                "circuit_state": {
+                    "$ref": "#/$defs/CircuitState"
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "OK",
+                        "ERROR",
+                        "TIMEOUT"
+                    ]
+                },
+                "spill_key": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "pattern": "^[a-z0-9_.:-]+$"
+                }
+            }
+        },
+        "SecurityPayload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "server_id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$"
+                },
+                "tool": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$"
+                },
+                "violation_code": {
+                    "type": "string",
+                    "minLength": 1
+                },
+                "budget_pct": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,203 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/silicore/silicore/schemas/worker-result.schema.json",
+    "title": "WorkerExecutionResult",
+    "description": "Normalized execution result envelope returned by a heterogeneous model core to the silicore kernel.",
+    "type": "object",
+    "required": [
+        "job_id",
+        "task_id",
+        "worker_id",
+        "attempt",
+        "usage",
+        "outcome"
+    ],
+    "additionalProperties": false,
+    "properties": {
+        "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifier of the parent DAG job."
+        },
+        "task_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "description": "Identifier of the executed TaskNode within the job DAG."
+        },
+        "worker_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Registered identifier of the worker core that executed this attempt."
+        },
+        "attempt": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based execution attempt counter matching the dispatched L1Frame."
+        },
+        "usage": {
+            "$ref": "#/$defs/TokenUsage"
+        },
+        "outcome": {
+            "oneOf": [
+                {
+                    "$ref": "#/$defs/FinalOutputOutcome"
+                },
+                {
+                    "$ref": "#/$defs/McpToolCallOutcome"
+                },
+                {
+                    "$ref": "#/$defs/ExecutionErrorOutcome"
+                }
+            ]
+        }
+    },
+    "$defs": {
+        "TokenUsage": {
+            "type": "object",
+            "description": "Exact token and latency accounting used by the kernel budget gate.",
+            "required": [
+                "prompt_tokens",
+                "cached_tokens",
+                "completion_tokens",
+                "latency_ms"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "prompt_tokens": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Total input tokens processed by the model, including cached prefix tokens."
+                },
+                "cached_tokens": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Subset of prompt_tokens served from provider prompt cache."
+                },
+                "completion_tokens": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Output tokens generated during this turn."
+                },
+                "latency_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "End-to-end model inference duration measured by the worker core in milliseconds."
+                }
+            }
+        },
+        "FinalOutputOutcome": {
+            "type": "object",
+            "description": "Task completed inference and produced structured artifacts ready for L3 CAS commit.",
+            "required": [
+                "type",
+                "artifacts"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "FINAL_OUTPUT"
+                },
+                "artifacts": {
+                    "type": "object",
+                    "description": "Map of artifact_key -> structured value. Keys must exactly match task.memory_writes.",
+                    "propertyNames": {
+                        "pattern": "^[a-z0-9_.:-]+$"
+                    },
+                    "additionalProperties": true
+                }
+            }
+        },
+        "McpToolCall": {
+            "type": "object",
+            "required": [
+                "call_id",
+                "server",
+                "tool",
+                "arguments"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "call_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Provider-issued or worker-generated identifier correlating the tool response."
+                },
+                "server": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$",
+                    "description": "Registered MCP peripheral server name."
+                },
+                "tool": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$",
+                    "description": "Exact tool name exposed by the target MCP server."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON arguments payload validated against the MCP tool input schema."
+                }
+            }
+        },
+        "McpToolCallOutcome": {
+            "type": "object",
+            "description": "Core yielded execution to wait for asynchronous MCP peripheral calls (RUNNING -> SUSPENDED_IO).",
+            "required": [
+                "type",
+                "assistant_message",
+                "tool_calls"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "MCP_TOOL_CALL"
+                },
+                "assistant_message": {
+                    "type": "object",
+                    "description": "Opaque provider assistant turn persisted in the L3 continuation frame."
+                },
+                "tool_calls": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "$ref": "#/$defs/McpToolCall"
+                    }
+                }
+            }
+        },
+        "ExecutionErrorOutcome": {
+            "type": "object",
+            "description": "Normalized failure reported by the worker core for retry or escalation handling.",
+            "required": [
+                "type",
+                "error_code",
+                "message",
+                "retryable"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "EXECUTION_ERROR"
+                },
+                "error_code": {
+                    "type": "string",
+                    "enum": [
+                        "RATE_LIMITED",
+                        "CONTEXT_OVERFLOW",
+                        "SCHEMA_VIOLATION",
+                        "UPSTREAM_TIMEOUT",
+                        "MODEL_REFUSAL"
+                    ]
+                },
+                "message": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Human-readable diagnostic summary for kernel logs and telemetry."
+                },
+                "retryable": {
+                    "type": "boolean",
+                    "description": "Whether the scheduler may transition the task to RETRY_WAIT under its retry_policy."
+                }
+            }
+        }
+    }
+}
