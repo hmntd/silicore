@@ -96,7 +96,7 @@ flowchart TD
 
 ## Roadmap
 
-- [ ] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
+- [x] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
 - [ ] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
 - [ ] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, and async MCP peripheral execution with thread suspension.
 - [ ] **v0.4 — Benchmarks & Live Demo:** Side-by-side latency, token-cost, and concurrency benchmarks against standard Manager-LLM loops, plus a live "Task Manager" observability UI.

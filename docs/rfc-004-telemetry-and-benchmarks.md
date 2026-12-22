@@ -237,4 +237,4 @@ Every benchmark run emits a self-contained JSON report that can be committed or 
 - [x] Define derived kernel metrics and OpenTelemetry GenAI semantic convention mapping (`RFC-004 §3`).
 - [x] Define fair-comparison invariants, Manager-LLM baseline, 4 canonical workloads (`B1`–`B4`), and release thresholds (`RFC-004 §4`).
 - [x] Extract `schemas/telemetry-event.schema.json` to complete the `v0.1` schema suite.
-- [ ] Tag `v0.1.0-rfc` and scaffold the Rust workspace for `v0.2` (`silicore-kernel`, `silicore-dag`, `silicore-mem`, `silicore-mcp`).
+- [x] Tag `v0.1.0-rfc` and scaffold the Rust workspace for `v0.2` (`silicore-kernel`, `silicore-dag`, `silicore-mem`, `silicore-mcp`).
