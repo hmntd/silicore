@@ -94,6 +94,17 @@ flowchart TD
 
 ---
 
+## Specifications
+
+| Spec | Title | Standalone JSON Schema |
+| :--- | :--- | :--- |
+| [RFC-001](docs/rfc-001-architecture.md) | Core Runtime Architecture, Scheduler & Versioned L3 Memory | [task-dag.schema.json](schemas/task-dag.schema.json) |
+| [RFC-002](docs/rfc-002-core-worker-protocol.md) | Core Worker Protocol, L1 Assembly & Output Contracts | [worker-result.schema.json](schemas/worker-result.schema.json) |
+| [RFC-003](docs/rfc-003-mcp-bus-and-security.md) | MCP System Bus, Security Boundaries & `SUSPENDED_IO` Protocol | [mcp-bus-config.schema.json](schemas/mcp-bus-config.schema.json) |
+| [RFC-004](docs/rfc-004-telemetry-and-benchmarks.md) | Kernel Telemetry Stream, Observability & Benchmark Suite | [telemetry-event.schema.json](schemas/telemetry-event.schema.json) |
+
+---
+
 ## Roadmap
 
 - [x] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.

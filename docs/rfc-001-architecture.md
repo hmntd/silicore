@@ -372,4 +372,4 @@ return { 1, next_ver } -- COMMIT OK
 - [x] Define Deterministic Scheduler State Machine and SMT I/O suspension semantics (`RFC-001 §3`).
 - [x] Define Versioned L3 CAS Commit and L3-to-RAM paging protocol (`RFC-001 §4`).
 - [x] Extract standalone JSON Schema to `schemas/task-dag.schema.json`.
-- [ ] Initialize Rust kernel daemon workspace (`silicore-kernel`, `silicore-dag`, `silicore-mem`, `silicore-mcp`).
+- [x] Initialize Rust kernel daemon workspace (`silicore-kernel`, `silicore-dag`, `silicore-mem`, `silicore-mcp`).
