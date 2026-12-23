@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  REDIS_URL: redis://127.0.0.1:6379
+  DATABASE_URL: postgres://silicore:silicore@127.0.0.1:5432/silicore
+
+jobs:
+  check-and-test:
+    name: Format, Clippy & Test
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: silicore
+          POSTGRES_USER: silicore
+          POSTGRES_PASSWORD: silicore
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U silicore -d silicore"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Apply database schema
+        env:
+          PGPASSWORD: silicore
+        run: psql -h 127.0.0.1 -U silicore -d silicore -v ON_ERROR_STOP=1 -f infra/init.sql
+
+      - name: Run workspace tests
+        run: cargo test --workspace

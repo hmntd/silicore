@@ -1,5 +1,7 @@
 # silicore
 
+[![CI](https://github.com/hmntd/silicore/actions/workflows/ci.yml/badge.svg)](https://github.com/hmntd/silicore/actions/workflows/ci.yml)
+
 **A deterministic, OS-style runtime for AI agents: heterogeneous model cores, tiered context memory, and MCP as the system bus.**
 
 > Stop using a $15/M-token reasoning model as a glorified task scheduler.
