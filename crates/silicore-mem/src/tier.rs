@@ -1,10 +1,19 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use silicore_dag::TaskNode;
+use thiserror::Error;
 use uuid::Uuid;
 
 /// Maximum inline payload byte size permitted in L3 Redis before paging out to RAM (`RFC-001 §4.4`).
 pub const L3_INLINE_MAX_BYTES: usize = 65_536;
+
+/// Fixed token overhead reserved for the kernel system framing header (`RFC-002 §4.1`).
+///
+/// Paired with [`estimate_tokens`], this provides deterministic budget accounting
+/// until a model-specific tokenizer (e.g., `tiktoken`) replaces the estimator.
+pub const SYSTEM_HEADER_TOKENS: usize = 128;
 
 /// Memory tier identifiers (`RFC-001 §4.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +38,15 @@ impl fmt::Display for MemoryTier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Deterministic whitespace-based token count approximation.
+///
+/// Intentionally avoids heavy tokenizer dependencies in `v0.2.0` so L1 budget
+/// enforcement and tests are fast and repeatable; swap with `tiktoken` in a
+/// later milestone if exact BPE counts are required.
+pub fn estimate_tokens(text: &str) -> usize {
+    text.split_whitespace().count()
 }
 
 /// Versioned record stored in `silicore:job:{job_id}:mem:{key}` (`RFC-001 §4.2`).
@@ -60,6 +78,113 @@ pub struct L1Slice {
     pub key: String,
     pub version: u64,
     pub content: String,
+}
+
+/// Self-contained execution frame dispatched by the kernel MMU to a worker core (`RFC-002 §4.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1Frame {
+    pub job_id: Uuid,
+    pub task_id: String,
+    pub attempt: u32,
+    pub instruction: String,
+    pub slices: Vec<L1Slice>,
+    pub read_versions: BTreeMap<String, u64>,
+    pub expected_write_versions: BTreeMap<String, u64>,
+    pub max_output_tokens: u32,
+}
+
+/// Resolved raw slice fetched from L3 Redis or paged in from PostgreSQL RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSlice {
+    pub version: u64,
+    pub payload: String,
+}
+
+/// Errors returned during deterministic L1 context assembly (`RFC-002 §4`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AssemblyError {
+    #[error(
+        "ERR_L1_OVERFLOW: static tokens ({static_tokens}) + reserved output ({reserved_output_tokens}) exceed max_l1_tokens ({max_l1_tokens})"
+    )]
+    ContextBudgetExceeded {
+        static_tokens: usize,
+        reserved_output_tokens: usize,
+        max_l1_tokens: usize,
+    },
+
+    #[error("required memory slice {0:?} is missing from L3 and RAM")]
+    MissingRequiredSlice(String),
+
+    #[error("storage error during L1 assembly: {0}")]
+    Storage(String),
+}
+
+/// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`.
+pub fn assemble_l1_from_resolved(
+    job_id: Uuid,
+    task: &TaskNode,
+    attempt: u32,
+    max_l1_tokens: u32,
+    reserved_output_tokens: u32,
+    resolved_reads: &BTreeMap<String, ResolvedSlice>,
+    expected_write_versions: BTreeMap<String, u64>,
+) -> Result<L1Frame, AssemblyError> {
+    let static_tokens = SYSTEM_HEADER_TOKENS + estimate_tokens(&task.instruction);
+    let total_static = static_tokens.saturating_add(reserved_output_tokens as usize);
+    let max_l1 = max_l1_tokens as usize;
+
+    if total_static > max_l1 {
+        return Err(AssemblyError::ContextBudgetExceeded {
+            static_tokens,
+            reserved_output_tokens: reserved_output_tokens as usize,
+            max_l1_tokens: max_l1,
+        });
+    }
+
+    let mut remaining_budget = max_l1 - total_static;
+    let mut read_versions = BTreeMap::new();
+    let mut slices = Vec::with_capacity(task.memory_reads.len());
+
+    for slice_ref in &task.memory_reads {
+        let Some(resolved) = resolved_reads.get(&slice_ref.key) else {
+            if slice_ref.required {
+                return Err(AssemblyError::MissingRequiredSlice(slice_ref.key.clone()));
+            }
+            continue;
+        };
+
+        read_versions.insert(slice_ref.key.clone(), resolved.version);
+        let slice_cap = (slice_ref.max_tokens as usize).min(remaining_budget);
+        if slice_cap == 0 {
+            break;
+        }
+
+        let (bounded_text, _omitted) = truncate_deterministic(
+            &slice_ref.key,
+            resolved.version,
+            &resolved.payload,
+            slice_cap,
+        );
+        let used_tokens = estimate_tokens(&bounded_text);
+        remaining_budget = remaining_budget.saturating_sub(used_tokens);
+
+        slices.push(L1Slice {
+            key: slice_ref.key.clone(),
+            version: resolved.version,
+            content: bounded_text,
+        });
+    }
+
+    Ok(L1Frame {
+        job_id,
+        task_id: task.id.clone(),
+        attempt,
+        instruction: task.instruction.clone(),
+        slices,
+        read_versions,
+        expected_write_versions,
+        max_output_tokens: reserved_output_tokens,
+    })
 }
 
 /// Deterministically truncates `content` to at most `max_tokens` whitespace-delimited tokens

@@ -7,6 +7,12 @@ pub const TELEMETRY_GLOBAL_STREAM: &str = "silicore:telemetry:events";
 /// Monotonic integer sequence counter for deterministic UI ordering (`RFC-004 §2.2`).
 pub const TELEMETRY_SEQ_KEY: &str = "silicore:telemetry:seq";
 
+/// Global retry queue sorted by `ready_at_ms` (`v0.2.0`).
+pub const RETRY_QUEUE_KEY: &str = "silicore:retryq";
+
+/// Set of currently active (`RUNNING`) job UUID strings (`v0.2.0`).
+pub const ACTIVE_JOBS_KEY: &str = "silicore:jobs:active";
+
 /// Atomic Redis Lua compare-and-swap commit script (`RFC-001 §4.3`).
 pub const CAS_COMMIT_LUA: &str = r#"-- KEYS[1]: silicore:job:{job_id}:mem:{out_key}
 -- ARGV[1]: expected_version (u64)
@@ -120,4 +126,29 @@ pub fn mcp_ratelimit(server_id: &str) -> String {
 /// Logical artifact key for spilled oversized MCP tool responses (`RFC-003 §4.3`).
 pub fn mcp_spill_key(task_id: &str, call_id: &str) -> String {
     format!("sys.mcp_spill.{task_id}.{call_id}")
+}
+
+/// Set of `"{job_id}:{task_id}"` members currently held by `worker_id` for O(k) reclamation.
+pub fn core_running(worker_id: Uuid) -> String {
+    format!("silicore:core:{worker_id}:running")
+}
+
+/// FIFO list holding serialized `L1Frame` payloads dispatched to `worker_id`.
+pub fn core_inbox(worker_id: Uuid) -> String {
+    format!("silicore:core:{worker_id}:inbox")
+}
+
+/// Hash mapping `task_id` -> serialized `TaskNode` JSON for a job.
+pub fn job_nodes(job_id: Uuid) -> String {
+    format!("silicore:job:{job_id}:nodes")
+}
+
+/// Set of direct downstream child task IDs depending on `task_id`.
+pub fn job_children(job_id: Uuid, task_id: &str) -> String {
+    format!("silicore:job:{job_id}:children:{task_id}")
+}
+
+/// Set of committed L3/RAM artifact keys belonging to `job_id`.
+pub fn job_mem_keys(job_id: Uuid) -> String {
+    format!("silicore:job:{job_id}:mem_keys")
 }

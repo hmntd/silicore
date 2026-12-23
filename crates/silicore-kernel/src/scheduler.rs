@@ -1,0 +1,924 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::str::FromStr;
+use std::time::Duration;
+
+use redis::AsyncCommands;
+use redis::aio::ConnectionManager;
+use silicore_dag::{CapabilityClass, TaskNode, TaskState};
+use silicore_mem::{
+    ACTIVE_JOBS_KEY, RETRY_QUEUE_KEY, assemble_l1_frame, core_affinity, core_inbox, core_lease,
+    core_meta, core_pool, core_running, job_children, job_meta, job_nodes, run_queue, task_state,
+};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::state::{AppState, now_ms};
+use crate::worker::ExecutionErrorCode;
+
+const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
+const MAX_AGE_SPAN_MS: u64 = 10_000_000_000_000; // ~317 years
+
+/// Computes a Redis ZSET score that preserves exact priority order and millisecond FIFO
+/// tie-breaking inside an IEEE-754 `f64` (53-bit significand).
+pub fn runq_score(priority: u8, ready_ts_ms: u64) -> f64 {
+    let offset = ready_ts_ms
+        .saturating_sub(EPOCH_BASE_MS)
+        .min(MAX_AGE_SPAN_MS);
+    let fifo_bonus = MAX_AGE_SPAN_MS - offset;
+    (priority as f64) * (MAX_AGE_SPAN_MS as f64) + (fifo_bonus as f64)
+}
+
+/// Computes exponential retry backoff: `backoff_ms * 2^(attempt - 1)`.
+pub fn compute_backoff_ms(backoff_ms: u64, attempt: u32) -> u64 {
+    let exp = attempt.saturating_sub(1).min(30);
+    backoff_ms.saturating_mul(1u64 << exp)
+}
+
+/// Returns the escalated `CapabilityClass` if the task should promote pools on retry (`RFC-001 §3.3`).
+pub fn should_escalate_capability(
+    attempt: u32,
+    error_code: Option<ExecutionErrorCode>,
+    escalate_to: Option<CapabilityClass>,
+) -> Option<CapabilityClass> {
+    if attempt >= 2
+        && matches!(
+            error_code,
+            Some(ExecutionErrorCode::SchemaViolation | ExecutionErrorCode::ModelRefusal)
+        )
+    {
+        escalate_to
+    } else {
+        None
+    }
+}
+
+/// Candidate worker core inspected during cache-affinity dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreCandidate {
+    pub worker_id: Uuid,
+    pub active_threads: u16,
+    pub max_concurrent_threads: u16,
+    pub drain_mode: bool,
+    pub max_l1_tokens: u32,
+    pub reserved_output_tokens: u32,
+    pub affinity_jobs: Vec<Uuid>,
+}
+
+/// Selects the best eligible core for `job_id`:
+/// 1. Excludes draining or saturated cores.
+/// 2. Prefers cores whose recent affinity list contains `job_id`.
+/// 3. Tie-breaks by lowest load ratio (`active_threads / max_concurrent_threads`), then `worker_id`.
+pub fn select_core_for_job(candidates: &[CoreCandidate], job_id: Uuid) -> Option<Uuid> {
+    candidates
+        .iter()
+        .filter(|c| !c.drain_mode && c.active_threads < c.max_concurrent_threads)
+        .min_by(|a, b| {
+            let a_hit = a.affinity_jobs.contains(&job_id);
+            let b_hit = b.affinity_jobs.contains(&job_id);
+            // Affinity hit sorts first (true > false reversed).
+            b_hit
+                .cmp(&a_hit)
+                .then_with(|| {
+                    let a_ratio =
+                        f64::from(a.active_threads) / f64::from(a.max_concurrent_threads.max(1));
+                    let b_ratio =
+                        f64::from(b.active_threads) / f64::from(b.max_concurrent_threads.max(1));
+                    a_ratio.total_cmp(&b_ratio)
+                })
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        })
+        .map(|c| c.worker_id)
+}
+
+/// Formats a queue/tracking member `"{job_id}:{task_id}"`.
+pub fn task_member(job_id: Uuid, task_id: &str) -> String {
+    format!("{job_id}:{task_id}")
+}
+
+/// Parses a `"{job_id}:{task_id}"` member back into `(Uuid, String)`.
+pub fn parse_task_member(member: &str) -> Option<(Uuid, String)> {
+    let (job_str, task_id) = member.split_once(':')?;
+    let job_id = Uuid::parse_str(job_str).ok()?;
+    if task_id.is_empty() {
+        return None;
+    }
+    Some((job_id, task_id.to_owned()))
+}
+
+const RELEASE_CORE_SLOT_LUA: &str = r#"
+local removed = redis.call("SREM", KEYS[1], ARGV[1])
+if removed == 1 then
+    local active = tonumber(redis.call("HGET", KEYS[2], "active_threads") or "0")
+    if active > 0 then
+        redis.call("HSET", KEYS[2], "active_threads", active - 1)
+    else
+        redis.call("HSET", KEYS[2], "active_threads", 0)
+    end
+end
+return removed
+"#;
+
+/// Idempotently removes `"{job_id}:{task_id}"` from `core:{worker_id}:running` and decrements
+/// `active_threads` (clamped at 0).
+pub async fn release_core_slot(
+    redis: &mut ConnectionManager,
+    worker_id: Uuid,
+    job_id: Uuid,
+    task_id: &str,
+) -> Result<bool, redis::RedisError> {
+    let script = redis::Script::new(RELEASE_CORE_SLOT_LUA);
+    let removed: i64 = script
+        .key(core_running(worker_id))
+        .key(core_meta(worker_id))
+        .arg(task_member(job_id, task_id))
+        .invoke_async(redis)
+        .await?;
+    Ok(removed == 1)
+}
+
+pub async fn load_task_node(
+    redis: &mut ConnectionManager,
+    job_id: Uuid,
+    task_id: &str,
+) -> Result<Option<TaskNode>, String> {
+    let raw: Option<String> = redis
+        .hget(job_nodes(job_id), task_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    raw.map(|json| serde_json::from_str(&json).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// Spawns the dispatch loop, dead-core lease reaper, and retry/timeout sweeper.
+pub fn spawn_background_tasks(
+    state: AppState,
+    shutdown: watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        tokio::spawn(run_dispatch_loop(state.clone(), shutdown.clone())),
+        tokio::spawn(run_reaper_loop(state.clone(), shutdown.clone())),
+        tokio::spawn(run_sweeper_loop(state, shutdown)),
+    ]
+}
+
+async fn run_dispatch_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
+    let poll = Duration::from_millis(state.config.dispatch_poll_ms);
+    loop {
+        if let Err(err) = dispatch_once(&state).await {
+            warn!(error = %err, "dispatch_once failed");
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            () = state.dispatch_notify.notified() => {}
+            () = tokio::time::sleep(poll) => {}
+        }
+    }
+    debug!("dispatch loop exited");
+}
+
+async fn run_reaper_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
+    let interval = Duration::from_millis(state.config.reaper_interval_ms);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(interval) => {
+                if let Err(err) = reap_dead_cores_once(&state).await {
+                    warn!(error = %err, "reap_dead_cores_once failed");
+                }
+            }
+        }
+    }
+    debug!("reaper loop exited");
+}
+
+async fn run_sweeper_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
+    let interval = Duration::from_millis(state.config.sweeper_interval_ms);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(interval) => {
+                if let Err(err) = sweep_retries_and_timeouts_once(&state).await {
+                    warn!(error = %err, "sweep_retries_and_timeouts_once failed");
+                }
+            }
+        }
+    }
+    debug!("sweeper loop exited");
+}
+
+async fn load_eligible_cores(
+    redis: &mut ConnectionManager,
+    capability: CapabilityClass,
+) -> Result<Vec<CoreCandidate>, String> {
+    let members: Vec<String> = redis
+        .smembers(core_pool(capability))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut candidates = Vec::new();
+
+    for member in members {
+        let Ok(worker_id) = Uuid::parse_str(&member) else {
+            continue;
+        };
+        let has_lease: bool = redis
+            .exists(core_lease(worker_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        if !has_lease {
+            continue;
+        }
+        let meta: BTreeMap<String, String> = redis
+            .hgetall(core_meta(worker_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        if meta.is_empty() {
+            continue;
+        }
+        let drain_mode = meta
+            .get("drain_mode")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let active_threads: u16 = meta
+            .get("active_threads")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let max_concurrent_threads: u16 = meta
+            .get("max_concurrent_threads")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let max_l1_tokens: u32 = meta
+            .get("max_l1_tokens")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32_768);
+        let reserved_output_tokens: u32 = meta
+            .get("reserved_output_tokens")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+
+        if drain_mode || active_threads >= max_concurrent_threads {
+            continue;
+        }
+
+        let affinity_raw: Vec<String> = redis
+            .lrange(core_affinity(worker_id), 0, 15)
+            .await
+            .map_err(|e| e.to_string())?;
+        let affinity_jobs = affinity_raw
+            .into_iter()
+            .filter_map(|s| Uuid::parse_str(&s).ok())
+            .collect();
+
+        candidates.push(CoreCandidate {
+            worker_id,
+            active_threads,
+            max_concurrent_threads,
+            drain_mode,
+            max_l1_tokens,
+            reserved_output_tokens,
+            affinity_jobs,
+        });
+    }
+
+    Ok(candidates)
+}
+
+/// Runs a single pass of the zero-token scheduler dispatch loop across all capability pools.
+pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
+    let mut redis = state.redis.clone();
+
+    for capability in CapabilityClass::ALL {
+        let runq_key = run_queue(capability);
+
+        loop {
+            let candidates = load_eligible_cores(&mut redis, capability).await?;
+            if candidates.is_empty() {
+                break;
+            }
+
+            let top: Vec<String> = redis
+                .zrevrange(&runq_key, 0, 0)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(member) = top.into_iter().next() else {
+                break;
+            };
+
+            let Some((job_id, task_id)) = parse_task_member(&member) else {
+                let _: i64 = redis.zrem(&runq_key, &member).await.unwrap_or(0);
+                continue;
+            };
+
+            let tkey = task_state(job_id, &task_id);
+            let tmeta: BTreeMap<String, String> =
+                redis.hgetall(&tkey).await.map_err(|e| e.to_string())?;
+            let current_state = tmeta.get("state").and_then(|s| TaskState::from_str(s).ok());
+            if current_state != Some(TaskState::Ready) {
+                let _: i64 = redis.zrem(&runq_key, &member).await.unwrap_or(0);
+                continue;
+            }
+
+            let Some(worker_id) = select_core_for_job(&candidates, job_id) else {
+                break;
+            };
+            let chosen = candidates
+                .iter()
+                .find(|c| c.worker_id == worker_id)
+                .expect("selected core must exist in candidates");
+
+            let removed: i64 = redis
+                .zrem(&runq_key, &member)
+                .await
+                .map_err(|e| e.to_string())?;
+            if removed == 0 {
+                continue;
+            }
+
+            let Some(task_node) = load_task_node(&mut redis, job_id, &task_id).await? else {
+                warn!(%job_id, %task_id, "missing serialized TaskNode during dispatch");
+                continue;
+            };
+
+            let prev_attempt: u32 = tmeta
+                .get("attempt")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let attempt = prev_attempt + 1;
+
+            let frame = match assemble_l1_frame(
+                &mut redis,
+                &state.pg,
+                job_id,
+                &task_node,
+                attempt,
+                chosen.max_l1_tokens,
+                chosen.reserved_output_tokens,
+            )
+            .await
+            {
+                Ok(frame) => frame,
+                Err(err) => {
+                    warn!(%job_id, %task_id, error = %err, "L1 assembly failed; failing task");
+                    handle_task_failure(
+                        state,
+                        job_id,
+                        &task_id,
+                        attempt,
+                        false,
+                        None,
+                        &err.to_string(),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+
+            let read_versions_json =
+                serde_json::to_string(&frame.read_versions).map_err(|e| e.to_string())?;
+            let expected_write_versions_json =
+                serde_json::to_string(&frame.expected_write_versions).map_err(|e| e.to_string())?;
+            let frame_json = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+            let started_at_ms = now_ms();
+
+            let mut pipe = redis::pipe();
+            pipe.atomic()
+                .hset_multiple(
+                    &tkey,
+                    &[
+                        ("state", TaskState::Running.as_str().to_owned()),
+                        ("attempt", attempt.to_string()),
+                        ("worker_id", worker_id.to_string()),
+                        ("started_at_ms", started_at_ms.to_string()),
+                        ("read_versions_json", read_versions_json),
+                        ("expected_write_versions_json", expected_write_versions_json),
+                    ],
+                )
+                .sadd(core_running(worker_id), &member)
+                .hincr(core_meta(worker_id), "active_threads", 1i64)
+                .lpush(core_affinity(worker_id), job_id.to_string())
+                .ltrim(core_affinity(worker_id), 0, 15)
+                .rpush(core_inbox(worker_id), frame_json);
+            let _: () = pipe
+                .query_async(&mut redis)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            state.inbox_notify.notify_waiters();
+            debug!(%job_id, %task_id, %worker_id, %attempt, %capability, "dispatched task");
+        }
+    }
+
+    Ok(())
+}
+
+/// Scans capability pools and reclaims tasks owned by cores whose lease expired (`RFC-002 §3.3`).
+pub async fn reap_dead_cores_once(state: &AppState) -> Result<usize, String> {
+    let mut redis = state.redis.clone();
+    let mut reaped = 0usize;
+
+    for capability in CapabilityClass::ALL {
+        let pool_key = core_pool(capability);
+        let members: Vec<String> = redis.smembers(&pool_key).await.map_err(|e| e.to_string())?;
+
+        for member in members {
+            let Ok(worker_id) = Uuid::parse_str(&member) else {
+                continue;
+            };
+            let has_lease: bool = redis
+                .exists(core_lease(worker_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            if has_lease {
+                continue;
+            }
+
+            info!(%worker_id, %capability, "reaping expired worker core");
+            reaped += 1;
+
+            let running_members: Vec<String> = redis
+                .smembers(core_running(worker_id))
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let _: () = redis::pipe()
+                .atomic()
+                .srem(&pool_key, &member)
+                .del(core_meta(worker_id))
+                .del(core_affinity(worker_id))
+                .del(core_inbox(worker_id))
+                .del(core_running(worker_id))
+                .query_async(&mut redis)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            for task_mem in running_members {
+                let Some((job_id, task_id)) = parse_task_member(&task_mem) else {
+                    continue;
+                };
+                let tkey = task_state(job_id, &task_id);
+                let tmeta: BTreeMap<String, String> =
+                    redis.hgetall(&tkey).await.map_err(|e| e.to_string())?;
+                if tmeta.get("state").map(String::as_str) != Some(TaskState::Running.as_str()) {
+                    continue;
+                }
+                if tmeta.get("worker_id").map(String::as_str) != Some(member.as_str()) {
+                    continue;
+                }
+
+                let attempt: u32 = tmeta
+                    .get("attempt")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+
+                let _: () = redis
+                    .hdel(&tkey, "worker_id")
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                handle_task_failure(
+                    state,
+                    job_id,
+                    &task_id,
+                    attempt,
+                    true,
+                    None,
+                    "dead core lease expired",
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(reaped)
+}
+
+/// Promotes due `RETRY_WAIT` tasks back to `READY` and enforces task timeouts / job deadlines.
+pub async fn sweep_retries_and_timeouts_once(state: &AppState) -> Result<(), String> {
+    let mut redis = state.redis.clone();
+    let now = now_ms();
+
+    // 1. Promote due retries from silicore:retryq.
+    let due: Vec<String> = redis
+        .zrangebyscore(RETRY_QUEUE_KEY, "-inf", now as f64)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut promoted_any = false;
+    for member in due {
+        let removed: i64 = redis
+            .zrem(RETRY_QUEUE_KEY, &member)
+            .await
+            .map_err(|e| e.to_string())?;
+        if removed == 0 {
+            continue;
+        }
+        let Some((job_id, task_id)) = parse_task_member(&member) else {
+            continue;
+        };
+        let tkey = task_state(job_id, &task_id);
+        let tmeta: BTreeMap<String, String> =
+            redis.hgetall(&tkey).await.map_err(|e| e.to_string())?;
+        if tmeta.get("state").map(String::as_str) != Some(TaskState::RetryWait.as_str()) {
+            continue;
+        }
+        let Some(node) = load_task_node(&mut redis, job_id, &task_id).await? else {
+            continue;
+        };
+        let capability = tmeta
+            .get("capability")
+            .and_then(|s| CapabilityClass::from_str(s).ok())
+            .unwrap_or(node.capability);
+
+        let score = runq_score(node.priority, now);
+        let _: () = redis::pipe()
+            .atomic()
+            .hset(&tkey, "state", TaskState::Ready.as_str())
+            .zadd(run_queue(capability), &member, score)
+            .query_async(&mut redis)
+            .await
+            .map_err(|e| e.to_string())?;
+        promoted_any = true;
+    }
+
+    if promoted_any {
+        state.dispatch_notify.notify_waiters();
+    }
+
+    // 2. Enforce job deadlines and per-task execution timeouts.
+    let active_jobs: Vec<String> = redis
+        .smembers(ACTIVE_JOBS_KEY)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for job_str in active_jobs {
+        let Ok(job_id) = Uuid::parse_str(&job_str) else {
+            continue;
+        };
+        let jmeta: BTreeMap<String, String> = redis
+            .hgetall(job_meta(job_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        if jmeta.get("status").map(String::as_str) != Some("RUNNING") {
+            let _: i64 = redis.srem(ACTIVE_JOBS_KEY, &job_str).await.unwrap_or(0);
+            continue;
+        }
+
+        let deadline_ms: u64 = jmeta
+            .get("deadline_ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u64::MAX);
+        if now > deadline_ms {
+            warn!(%job_id, "job deadline exceeded; aborting job");
+            abort_job(state, job_id, "DEADLINE_EXCEEDED").await?;
+            continue;
+        }
+
+        let node_ids: Vec<String> = redis
+            .hkeys(job_nodes(job_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        for task_id in node_ids {
+            let tkey = task_state(job_id, &task_id);
+            let tmeta: BTreeMap<String, String> =
+                redis.hgetall(&tkey).await.map_err(|e| e.to_string())?;
+            if tmeta.get("state").map(String::as_str) != Some(TaskState::Running.as_str()) {
+                continue;
+            }
+            let started_at_ms: u64 = tmeta
+                .get("started_at_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(now);
+            let Some(node) = load_task_node(&mut redis, job_id, &task_id).await? else {
+                continue;
+            };
+            if now > started_at_ms.saturating_add(node.timeout_ms) {
+                warn!(%job_id, %task_id, "task execution timeout exceeded");
+                if let Some(wid) = tmeta.get("worker_id").and_then(|s| Uuid::parse_str(s).ok()) {
+                    let _ = release_core_slot(&mut redis, wid, job_id, &task_id).await;
+                }
+                let attempt: u32 = tmeta
+                    .get("attempt")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let _: () = redis.hdel(&tkey, "worker_id").await.unwrap_or(());
+                handle_task_failure(
+                    state,
+                    job_id,
+                    &task_id,
+                    attempt,
+                    true,
+                    Some(ExecutionErrorCode::UpstreamTimeout),
+                    "task execution timeout exceeded",
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Handles a failed, timed-out, orphaned, or CAS-conflicted task attempt.
+pub async fn handle_task_failure(
+    state: &AppState,
+    job_id: Uuid,
+    task_id: &str,
+    attempt: u32,
+    retryable: bool,
+    error_code: Option<ExecutionErrorCode>,
+    reason: &str,
+) -> Result<TaskState, String> {
+    let mut redis = state.redis.clone();
+    let Some(node) = load_task_node(&mut redis, job_id, task_id).await? else {
+        return Err(format!("missing task node {task_id} for job {job_id}"));
+    };
+    let tkey = task_state(job_id, task_id);
+
+    if retryable && attempt < u32::from(node.retry_policy.max_attempts) {
+        let current_cap: CapabilityClass = redis
+            .hget::<_, _, Option<String>>(&tkey, "capability")
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|s| CapabilityClass::from_str(&s).ok())
+            .unwrap_or(node.capability);
+
+        let next_cap =
+            should_escalate_capability(attempt, error_code, node.retry_policy.escalate_capability)
+                .unwrap_or(current_cap);
+
+        let ready_at_ms =
+            now_ms().saturating_add(compute_backoff_ms(node.retry_policy.backoff_ms, attempt));
+        let member = task_member(job_id, task_id);
+
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .hset_multiple(
+                &tkey,
+                &[
+                    ("state", TaskState::RetryWait.as_str().to_owned()),
+                    ("capability", next_cap.as_str().to_owned()),
+                    ("last_error", reason.to_owned()),
+                ],
+            )
+            .hdel(&tkey, "worker_id")
+            .zadd(RETRY_QUEUE_KEY, &member, ready_at_ms as f64);
+        let _: () = pipe
+            .query_async(&mut redis)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        debug!(%job_id, %task_id, %attempt, %next_cap, %ready_at_ms, "scheduled task retry");
+        return Ok(TaskState::RetryWait);
+    }
+
+    // Terminal failure: mark FAILED and cascade CANCELLED to all transitive downstream dependents.
+    let _: () = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            &tkey,
+            &[
+                ("state", TaskState::Failed.as_str().to_owned()),
+                ("last_error", reason.to_owned()),
+            ],
+        )
+        .hdel(&tkey, "worker_id")
+        .query_async(&mut redis)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    cascade_cancel_downstream(&mut redis, job_id, task_id).await?;
+    reconcile_job_status(state, job_id).await?;
+
+    Ok(TaskState::Failed)
+}
+
+async fn cascade_cancel_downstream(
+    redis: &mut ConnectionManager,
+    job_id: Uuid,
+    failed_task_id: &str,
+) -> Result<(), String> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(failed_task_id.to_owned());
+
+    while let Some(curr) = queue.pop_front() {
+        let children: Vec<String> = redis
+            .smembers(job_children(job_id, &curr))
+            .await
+            .map_err(|e| e.to_string())?;
+        for child in children {
+            if !visited.insert(child.clone()) {
+                continue;
+            }
+            let ckey = task_state(job_id, &child);
+            let cmeta: BTreeMap<String, String> =
+                redis.hgetall(&ckey).await.map_err(|e| e.to_string())?;
+            let cstate = cmeta.get("state").and_then(|s| TaskState::from_str(s).ok());
+            if matches!(
+                cstate,
+                Some(TaskState::Completed | TaskState::Failed | TaskState::Cancelled)
+            ) {
+                continue;
+            }
+            let member = task_member(job_id, &child);
+            let cap = cmeta
+                .get("capability")
+                .and_then(|s| CapabilityClass::from_str(s).ok());
+
+            let mut pipe = redis::pipe();
+            pipe.atomic()
+                .hset_multiple(
+                    &ckey,
+                    &[
+                        ("state", TaskState::Cancelled.as_str().to_owned()),
+                        ("last_error", "upstream task failed".to_owned()),
+                    ],
+                )
+                .hdel(&ckey, "worker_id")
+                .zrem(RETRY_QUEUE_KEY, &member);
+            if let Some(c) = cap {
+                pipe.zrem(run_queue(c), &member);
+            }
+            let _: () = pipe.query_async(redis).await.map_err(|e| e.to_string())?;
+
+            if let Some(wid) = cmeta.get("worker_id").and_then(|s| Uuid::parse_str(s).ok()) {
+                let _ = release_core_slot(redis, wid, job_id, &child).await;
+            }
+
+            queue.push_back(child);
+        }
+    }
+
+    Ok(())
+}
+
+/// Aborts an entire job (budget exceeded or wall-time deadline exceeded), cancelling all
+/// non-terminal tasks and persisting `FAILED` status to PostgreSQL.
+pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(), String> {
+    let mut redis = state.redis.clone();
+
+    let node_ids: Vec<String> = redis
+        .hkeys(job_nodes(job_id))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for task_id in node_ids {
+        let tkey = task_state(job_id, &task_id);
+        let tmeta: BTreeMap<String, String> =
+            redis.hgetall(&tkey).await.map_err(|e| e.to_string())?;
+        let tstate = tmeta.get("state").and_then(|s| TaskState::from_str(s).ok());
+        if matches!(
+            tstate,
+            Some(TaskState::Completed | TaskState::Failed | TaskState::Cancelled)
+        ) {
+            continue;
+        }
+        let member = task_member(job_id, &task_id);
+        let cap = tmeta
+            .get("capability")
+            .and_then(|s| CapabilityClass::from_str(s).ok());
+
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .hset_multiple(
+                &tkey,
+                &[
+                    ("state", TaskState::Cancelled.as_str().to_owned()),
+                    ("last_error", reason.to_owned()),
+                ],
+            )
+            .hdel(&tkey, "worker_id")
+            .zrem(RETRY_QUEUE_KEY, &member);
+        if let Some(c) = cap {
+            pipe.zrem(run_queue(c), &member);
+        }
+        let _: () = pipe
+            .query_async(&mut redis)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(wid) = tmeta.get("worker_id").and_then(|s| Uuid::parse_str(s).ok()) {
+            let _ = release_core_slot(&mut redis, wid, job_id, &task_id).await;
+        }
+    }
+
+    let _: () = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            job_meta(job_id),
+            &[("status", "FAILED"), ("abort_reason", reason)],
+        )
+        .srem(ACTIVE_JOBS_KEY, job_id.to_string())
+        .query_async(&mut redis)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    sync_job_to_postgres(&mut redis, &state.pg, job_id, "FAILED").await?;
+    state.dispatch_notify.notify_waiters();
+    Ok(())
+}
+
+/// Checks whether all tasks in a job are terminal and updates job status accordingly.
+pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), String> {
+    let mut redis = state.redis.clone();
+    let jstatus: Option<String> = redis
+        .hget(job_meta(job_id), "status")
+        .await
+        .map_err(|e| e.to_string())?;
+    if jstatus.as_deref() != Some("RUNNING") {
+        return Ok(());
+    }
+
+    let node_ids: Vec<String> = redis
+        .hkeys(job_nodes(job_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    if node_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut any_non_terminal = false;
+    let mut any_failed = false;
+    for task_id in node_ids {
+        let st: Option<String> = redis
+            .hget(task_state(job_id, &task_id), "state")
+            .await
+            .map_err(|e| e.to_string())?;
+        match st.and_then(|s| TaskState::from_str(&s).ok()) {
+            Some(TaskState::Completed) => {}
+            Some(TaskState::Failed | TaskState::Cancelled) => any_failed = true,
+            _ => {
+                any_non_terminal = true;
+                break;
+            }
+        }
+    }
+
+    if any_non_terminal {
+        return Ok(());
+    }
+
+    let final_status = if any_failed { "FAILED" } else { "COMPLETED" };
+    let _: () = redis::pipe()
+        .atomic()
+        .hset(job_meta(job_id), "status", final_status)
+        .srem(ACTIVE_JOBS_KEY, job_id.to_string())
+        .query_async(&mut redis)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    sync_job_to_postgres(&mut redis, &state.pg, job_id, final_status).await?;
+    info!(%job_id, status = final_status, "job reached terminal state");
+    Ok(())
+}
+
+/// Syncs `status`, `tokens_used`, and `cost_usd` from Redis job metadata to PostgreSQL.
+pub async fn sync_job_to_postgres(
+    redis: &mut ConnectionManager,
+    pg: &sqlx::PgPool,
+    job_id: Uuid,
+    status: &str,
+) -> Result<(), String> {
+    let jmeta: BTreeMap<String, String> = redis
+        .hgetall(job_meta(job_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let tokens_used: i64 = jmeta
+        .get("tokens_used")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let cost_usd: f64 = jmeta
+        .get("cost_usd")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+
+    sqlx::query(
+        r#"
+        UPDATE silicore_jobs
+        SET status = $2, tokens_used = $3, cost_usd = $4, updated_at = NOW()
+        WHERE job_id = $1
+        "#,
+    )
+    .bind(job_id)
+    .bind(status)
+    .bind(tokens_used)
+    .bind(cost_usd)
+    .execute(pg)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}

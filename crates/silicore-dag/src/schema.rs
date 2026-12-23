@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,14 @@ pub enum CapabilityClass {
 }
 
 impl CapabilityClass {
+    pub const ALL: [Self; 5] = [
+        Self::Reasoning,
+        Self::FastExtract,
+        Self::CodeGen,
+        Self::McpIo,
+        Self::LocalEmbed,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Reasoning => "reasoning",
@@ -24,6 +33,21 @@ impl CapabilityClass {
             Self::CodeGen => "code_gen",
             Self::McpIo => "mcp_io",
             Self::LocalEmbed => "local_embed",
+        }
+    }
+}
+
+impl FromStr for CapabilityClass {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "reasoning" => Ok(Self::Reasoning),
+            "fast_extract" => Ok(Self::FastExtract),
+            "code_gen" => Ok(Self::CodeGen),
+            "mcp_io" => Ok(Self::McpIo),
+            "local_embed" => Ok(Self::LocalEmbed),
+            other => Err(format!("unknown capability class: {other:?}")),
         }
     }
 }
@@ -66,6 +90,24 @@ impl TaskState {
 impl fmt::Display for TaskState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "PENDING" => Ok(Self::Pending),
+            "READY" => Ok(Self::Ready),
+            "RUNNING" => Ok(Self::Running),
+            "SUSPENDED_IO" => Ok(Self::SuspendedIo),
+            "RETRY_WAIT" => Ok(Self::RetryWait),
+            "COMPLETED" => Ok(Self::Completed),
+            "FAILED" => Ok(Self::Failed),
+            "CANCELLED" => Ok(Self::Cancelled),
+            other => Err(format!("unknown task state: {other:?}")),
+        }
     }
 }
 

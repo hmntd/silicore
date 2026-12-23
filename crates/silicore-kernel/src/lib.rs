@@ -1,18 +1,46 @@
+pub mod scheduler;
+pub mod state;
 pub mod telemetry;
 pub mod worker;
 
+use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
+use std::time::Duration;
+
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Serialize;
-use silicore_dag::{TaskDag, validate_dag};
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use silicore_dag::{CapabilityClass, TaskDag, TaskState, validate_dag};
+use silicore_mem::{
+    ACTIVE_JOBS_KEY, CasCommitOutcome, L1Frame, cas_commit_artifact, core_affinity, core_inbox,
+    core_lease, core_meta, core_pool, core_running, job_children, job_mem_keys, job_meta,
+    job_nodes, l3_artifact, run_queue, seed_initial_artifact, task_deps, task_state,
+};
+use uuid::Uuid;
+
+use crate::scheduler::{
+    abort_job, handle_task_failure, load_task_node, reconcile_job_status, release_core_slot,
+    runq_score, sync_job_to_postgres, task_member,
+};
+use crate::state::{AppState, now_ms};
+use crate::worker::{
+    CoreHeartbeat, CorePricing, CoreRegistration, ExecutionErrorCode, WorkerExecutionResult,
+    WorkerOutcome,
+};
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postgres: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -26,12 +54,112 @@ struct ErrorResponse {
     error: String,
 }
 
-async fn healthz() -> (StatusCode, Json<HealthResponse>) {
+#[derive(Debug, Serialize)]
+struct JobAcceptedResponse {
+    job_id: Uuid,
+    status: &'static str,
+    ready_tasks: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeStatusSummary {
+    id: String,
+    state: String,
+    attempt: u32,
+    capability: String,
+    worker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ArtifactSummary {
+    key: String,
+    version: u64,
+    tier: String,
+    token_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct JobStatusResponse {
+    job_id: Uuid,
+    status: String,
+    tokens_used: u64,
+    cost_usd: f64,
+    routing_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abort_reason: Option<String>,
+    nodes: Vec<NodeStatusSummary>,
+    artifacts: Vec<ArtifactSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct CoreSummary {
+    worker_id: Uuid,
+    model_id: String,
+    provider: String,
+    active_threads: u16,
+    max_concurrent_threads: u16,
+    drain_mode: bool,
+    avg_ttft_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteCoreQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NextTaskQuery {
+    timeout_ms: Option<u64>,
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+    (status, Json(ErrorResponse { error: msg.into() })).into_response()
+}
+
+async fn healthz_static() -> (StatusCode, Json<HealthResponse>) {
     (
         StatusCode::OK,
         Json(HealthResponse {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
+            redis: None,
+            postgres: None,
+        }),
+    )
+}
+
+async fn healthz_live(State(state): State<AppState>) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    let redis_res: Result<String, redis::RedisError> =
+        redis::cmd("PING").query_async(&mut redis).await;
+    let pg_res: Result<(i32,), sqlx::Error> = sqlx::query_as("SELECT 1").fetch_one(&state.pg).await;
+
+    let redis_status = match &redis_res {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => format!("error: {e}"),
+    };
+    let pg_status = match &pg_res {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => format!("error: {e}"),
+    };
+
+    let healthy = redis_res.is_ok() && pg_res.is_ok();
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        code,
+        Json(HealthResponse {
+            status: if healthy { "ok" } else { "degraded" },
+            version: env!("CARGO_PKG_VERSION"),
+            redis: Some(redis_status),
+            postgres: Some(pg_status),
         }),
     )
 }
@@ -40,13 +168,7 @@ async fn validate_dag_handler(payload: Result<Json<TaskDag>, JsonRejection>) -> 
     let Json(dag) = match payload {
         Ok(json) => json,
         Err(rejection) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(ErrorResponse {
-                    error: rejection.body_text(),
-                }),
-            )
-                .into_response();
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text());
         }
     };
 
@@ -59,19 +181,853 @@ async fn validate_dag_handler(payload: Result<Json<TaskDag>, JsonRejection>) -> 
             }),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ErrorResponse {
-                error: err.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(err) => json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()),
     }
 }
 
-/// Builds the kernel HTTP router (`GET /healthz`, `POST /v1/dags/validate`).
-pub fn build_router() -> Router {
+async fn register_core_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<CoreRegistration>, JsonRejection>,
+) -> impl IntoResponse {
+    let Json(reg) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text());
+        }
+    };
+
+    if let Err(err) = reg.validate() {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string());
+    }
+
+    let mut redis = state.redis.clone();
+    let registered_at_ms = now_ms();
+    let worker_id = reg.worker_id;
+
+    let res: Result<(), redis::RedisError> = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            core_meta(worker_id),
+            &[
+                ("capability", reg.capability.as_str().to_owned()),
+                ("provider", reg.provider.clone()),
+                ("model_id", reg.model_id.clone()),
+                (
+                    "max_concurrent_threads",
+                    reg.max_concurrent_threads.to_string(),
+                ),
+                ("active_threads", "0".to_owned()),
+                ("max_l1_tokens", reg.max_l1_tokens.to_string()),
+                (
+                    "reserved_output_tokens",
+                    reg.reserved_output_tokens.to_string(),
+                ),
+                ("input_usd_per_1m", reg.pricing.input_usd_per_1m.to_string()),
+                (
+                    "cached_input_usd_per_1m",
+                    reg.pricing.cached_input_usd_per_1m.to_string(),
+                ),
+                (
+                    "output_usd_per_1m",
+                    reg.pricing.output_usd_per_1m.to_string(),
+                ),
+                ("drain_mode", "false".to_owned()),
+                ("avg_ttft_ms", "0".to_owned()),
+                ("upstream_error_rate_1m", "0".to_owned()),
+                ("registered_at_ms", registered_at_ms.to_string()),
+            ],
+        )
+        .sadd(core_pool(reg.capability), worker_id.to_string())
+        .pset_ex(core_lease(worker_id), "1", state.config.lease_ttl_ms)
+        .query_async(&mut redis)
+        .await;
+
+    if let Err(err) = res {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("redis error: {err}"),
+        );
+    }
+
+    state.dispatch_notify.notify_waiters();
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "worker_id": worker_id,
+            "capability": reg.capability.as_str(),
+            "lease_ttl_ms": state.config.lease_ttl_ms,
+        })),
+    )
+        .into_response()
+}
+
+async fn heartbeat_core_handler(
+    State(state): State<AppState>,
+    Path(worker_id): Path<Uuid>,
+    payload: Result<Json<CoreHeartbeat>, JsonRejection>,
+) -> impl IntoResponse {
+    let Json(hb) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text());
+        }
+    };
+
+    if hb.worker_id != worker_id {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "heartbeat worker_id does not match URL path",
+        );
+    }
+
+    let mut redis = state.redis.clone();
+    let exists: bool = match redis.exists(core_meta(worker_id)).await {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return json_error(StatusCode::NOT_FOUND, "worker core not registered");
+    }
+
+    let kernel_active: u16 = redis
+        .hget::<_, _, Option<String>>(core_meta(worker_id), "active_threads")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if kernel_active != hb.active_threads {
+        tracing::debug!(
+            %worker_id,
+            kernel_active,
+            reported_active = hb.active_threads,
+            "core active_threads differs from kernel authoritative count"
+        );
+    }
+
+    let res: Result<(), redis::RedisError> = redis::pipe()
+        .atomic()
+        .pset_ex(core_lease(worker_id), "1", state.config.lease_ttl_ms)
+        .hset_multiple(
+            core_meta(worker_id),
+            &[
+                ("drain_mode", hb.drain_mode.to_string()),
+                ("avg_ttft_ms", hb.health.avg_ttft_ms.to_string()),
+                (
+                    "upstream_error_rate_1m",
+                    hb.health.upstream_error_rate_1m.to_string(),
+                ),
+            ],
+        )
+        .query_async(&mut redis)
+        .await;
+
+    if let Err(err) = res {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    if !hb.drain_mode {
+        state.dispatch_notify.notify_waiters();
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "worker_id": worker_id,
+            "lease_ttl_ms": state.config.lease_ttl_ms,
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_core_handler(
+    State(state): State<AppState>,
+    Path(worker_id): Path<Uuid>,
+    Query(query): Query<DeleteCoreQuery>,
+) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    let meta: BTreeMap<String, String> = match redis.hgetall(core_meta(worker_id)).await {
+        Ok(m) => m,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if meta.is_empty() {
+        return json_error(StatusCode::NOT_FOUND, "worker core not registered");
+    }
+
+    let active_threads: u16 = meta
+        .get("active_threads")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if active_threads > 0 && !query.force {
+        return json_error(
+            StatusCode::CONFLICT,
+            format!(
+                "core still holds {active_threads} active thread(s); use ?force=true to override"
+            ),
+        );
+    }
+
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .del(core_meta(worker_id))
+        .del(core_lease(worker_id))
+        .del(core_affinity(worker_id))
+        .del(core_inbox(worker_id))
+        .del(core_running(worker_id));
+    if let Some(cap) = meta
+        .get("capability")
+        .and_then(|s| CapabilityClass::from_str(s).ok())
+    {
+        pipe.srem(core_pool(cap), worker_id.to_string());
+    }
+    if let Err(err) = pipe.query_async::<()>(&mut redis).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn list_cores_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    let mut grouped: BTreeMap<String, Vec<CoreSummary>> = BTreeMap::new();
+
+    for cap in CapabilityClass::ALL {
+        let members: Vec<String> = match redis.smembers(core_pool(cap)).await {
+            Ok(m) => m,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let mut summaries = Vec::new();
+        for member in members {
+            let Ok(worker_id) = Uuid::parse_str(&member) else {
+                continue;
+            };
+            let meta: BTreeMap<String, String> = redis
+                .hgetall(core_meta(worker_id))
+                .await
+                .unwrap_or_default();
+            if meta.is_empty() {
+                continue;
+            }
+            summaries.push(CoreSummary {
+                worker_id,
+                model_id: meta.get("model_id").cloned().unwrap_or_default(),
+                provider: meta.get("provider").cloned().unwrap_or_default(),
+                active_threads: meta
+                    .get("active_threads")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                max_concurrent_threads: meta
+                    .get("max_concurrent_threads")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                drain_mode: meta
+                    .get("drain_mode")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false),
+                avg_ttft_ms: meta
+                    .get("avg_ttft_ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            });
+        }
+        grouped.insert(cap.as_str().to_owned(), summaries);
+    }
+
+    (StatusCode::OK, Json(grouped)).into_response()
+}
+
+async fn next_task_handler(
+    State(state): State<AppState>,
+    Path(worker_id): Path<Uuid>,
+    Query(query): Query<NextTaskQuery>,
+) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    let exists: bool = match redis.exists(core_meta(worker_id)).await {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return json_error(StatusCode::NOT_FOUND, "worker core not registered");
+    }
+
+    let timeout_ms = query.timeout_ms.unwrap_or(5_000).min(10_000);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let inbox_key = core_inbox(worker_id);
+
+    loop {
+        let notified = state.inbox_notify.notified();
+        match redis.lpop::<_, Option<String>>(&inbox_key, None).await {
+            Ok(Some(raw)) => match serde_json::from_str::<L1Frame>(&raw) {
+                Ok(frame) => return (StatusCode::OK, Json(frame)).into_response(),
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("corrupt L1Frame in inbox: {e}"),
+                    );
+                }
+            },
+            Ok(None) => {}
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        let wait = remaining.min(Duration::from_millis(100));
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+async fn submit_job_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<TaskDag>, JsonRejection>,
+) -> impl IntoResponse {
+    let Json(dag) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text());
+        }
+    };
+
+    if let Err(err) = validate_dag(&dag) {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string());
+    }
+
+    let job_id = dag.job_id;
+    let now = now_ms();
+    let deadline_ms = now.saturating_add(dag.global_budget.max_wall_time_ms);
+    let dag_json = match serde_json::to_value(&dag) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let insert_res = sqlx::query(
+        r#"
+        INSERT INTO silicore_jobs (job_id, goal, dag_json, status, tokens_used, cost_usd)
+        VALUES ($1, $2, $3, 'RUNNING', 0, 0)
+        "#,
+    )
+    .bind(job_id)
+    .bind(&dag.goal)
+    .bind(dag_json)
+    .execute(&state.pg)
+    .await;
+
+    if let Err(err) = insert_res {
+        if let sqlx::Error::Database(db_err) = &err
+            && db_err.code().as_deref() == Some("23505")
+        {
+            return json_error(StatusCode::CONFLICT, format!("job {job_id} already exists"));
+        }
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("postgres error: {err}"),
+        );
+    }
+
+    let mut redis = state.redis.clone();
+
+    if let Err(err) = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            job_meta(job_id),
+            &[
+                ("status", "RUNNING".to_owned()),
+                ("tokens_used", "0".to_owned()),
+                ("cost_usd", "0".to_owned()),
+                ("max_tokens", dag.global_budget.max_tokens.to_string()),
+                ("max_cost_usd", dag.global_budget.max_cost_usd.to_string()),
+                ("deadline_ms", deadline_ms.to_string()),
+                ("node_count", dag.nodes.len().to_string()),
+                ("routing_tokens", "0".to_owned()),
+            ],
+        )
+        .sadd(ACTIVE_JOBS_KEY, job_id.to_string())
+        .query_async::<()>(&mut redis)
+        .await
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    for (key, value) in &dag.initial_context {
+        let raw_payload = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if let Err(err) =
+            seed_initial_artifact(&mut redis, &state.pg, job_id, key, now, &raw_payload).await
+        {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        }
+    }
+
+    let mut ready_tasks = Vec::new();
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+
+    for node in &dag.nodes {
+        let node_json = match serde_json::to_string(node) {
+            Ok(j) => j,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let in_degree = node.depends_on.len();
+        let initial_state = if in_degree == 0 {
+            TaskState::Ready
+        } else {
+            TaskState::Pending
+        };
+
+        pipe.hset(job_nodes(job_id), &node.id, node_json)
+            .set(task_deps(job_id, &node.id), in_degree as i64)
+            .hset_multiple(
+                task_state(job_id, &node.id),
+                &[
+                    ("state", initial_state.as_str().to_owned()),
+                    ("attempt", "0".to_owned()),
+                    ("capability", node.capability.as_str().to_owned()),
+                ],
+            );
+
+        for parent in &node.depends_on {
+            pipe.sadd(job_children(job_id, parent), &node.id);
+        }
+
+        if in_degree == 0 {
+            let member = task_member(job_id, &node.id);
+            let score = runq_score(node.priority, now);
+            pipe.zadd(run_queue(node.capability), member, score);
+            ready_tasks.push(node.id.clone());
+        }
+    }
+
+    if let Err(err) = pipe.query_async::<()>(&mut redis).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    state.dispatch_notify.notify_waiters();
+
+    (
+        StatusCode::ACCEPTED,
+        Json(JobAcceptedResponse {
+            job_id,
+            status: "RUNNING",
+            ready_tasks,
+        }),
+    )
+        .into_response()
+}
+
+async fn get_job_handler(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    let jmeta: BTreeMap<String, String> = match redis.hgetall(job_meta(job_id)).await {
+        Ok(m) => m,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if jmeta.is_empty() {
+        return json_error(StatusCode::NOT_FOUND, "job not found");
+    }
+
+    let mut node_ids: Vec<String> = redis.hkeys(job_nodes(job_id)).await.unwrap_or_default();
+    node_ids.sort();
+
+    let mut nodes = Vec::with_capacity(node_ids.len());
+    for task_id in node_ids {
+        let tmeta: BTreeMap<String, String> = redis
+            .hgetall(task_state(job_id, &task_id))
+            .await
+            .unwrap_or_default();
+        nodes.push(NodeStatusSummary {
+            id: task_id,
+            state: tmeta.get("state").cloned().unwrap_or_default(),
+            attempt: tmeta
+                .get("attempt")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            capability: tmeta.get("capability").cloned().unwrap_or_default(),
+            worker_id: tmeta.get("worker_id").cloned(),
+            last_error: tmeta.get("last_error").cloned(),
+        });
+    }
+
+    let mut mem_keys: Vec<String> = redis
+        .smembers(job_mem_keys(job_id))
+        .await
+        .unwrap_or_default();
+    mem_keys.sort();
+    let mut artifacts = Vec::with_capacity(mem_keys.len());
+    for key in mem_keys {
+        let ameta: BTreeMap<String, String> = redis
+            .hgetall(l3_artifact(job_id, &key))
+            .await
+            .unwrap_or_default();
+        if ameta.is_empty() {
+            continue;
+        }
+        artifacts.push(ArtifactSummary {
+            key,
+            version: ameta
+                .get("version")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            tier: ameta.get("tier").cloned().unwrap_or_default(),
+            token_count: ameta
+                .get("token_count")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        });
+    }
+
+    (
+        StatusCode::OK,
+        Json(JobStatusResponse {
+            job_id,
+            status: jmeta.get("status").cloned().unwrap_or_default(),
+            tokens_used: jmeta
+                .get("tokens_used")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            cost_usd: jmeta
+                .get("cost_usd")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0),
+            routing_tokens: jmeta
+                .get("routing_tokens")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            abort_reason: jmeta.get("abort_reason").cloned(),
+            nodes,
+            artifacts,
+        }),
+    )
+        .into_response()
+}
+
+async fn submit_task_result_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<WorkerExecutionResult>, JsonRejection>,
+) -> impl IntoResponse {
+    let Json(result) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text());
+        }
+    };
+
+    if matches!(result.outcome, WorkerOutcome::McpToolCall { .. }) {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "MCP bus execution is scheduled for v0.3.0",
+        );
+    }
+
+    let mut redis = state.redis.clone();
+    let tkey = task_state(result.job_id, &result.task_id);
+    let tmeta: BTreeMap<String, String> = match redis.hgetall(&tkey).await {
+        Ok(m) => m,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if tmeta.is_empty() {
+        return json_error(StatusCode::NOT_FOUND, "task not found");
+    }
+
+    let current_state = tmeta.get("state").and_then(|s| TaskState::from_str(s).ok());
+    let assigned_worker = tmeta.get("worker_id").and_then(|s| Uuid::parse_str(s).ok());
+    let current_attempt: u32 = tmeta
+        .get("attempt")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    if current_state != Some(TaskState::Running)
+        || assigned_worker != Some(result.worker_id)
+        || current_attempt != result.attempt
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "stale or mismatched task result (task is not RUNNING for this worker/attempt)",
+        );
+    }
+
+    let cmeta: BTreeMap<String, String> = redis
+        .hgetall(core_meta(result.worker_id))
+        .await
+        .unwrap_or_default();
+    let pricing = CorePricing {
+        input_usd_per_1m: cmeta
+            .get("input_usd_per_1m")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0),
+        cached_input_usd_per_1m: cmeta
+            .get("cached_input_usd_per_1m")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0),
+        output_usd_per_1m: cmeta
+            .get("output_usd_per_1m")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0),
+    };
+
+    // Release core slot and notify dispatcher right away.
+    let _ = release_core_slot(&mut redis, result.worker_id, result.job_id, &result.task_id).await;
+    state.dispatch_notify.notify_waiters();
+
+    // Gate 1: Accounting & Budget Gate.
+    let turn_tokens = result
+        .usage
+        .prompt_tokens
+        .saturating_add(result.usage.completion_tokens);
+    let turn_cost = result.usage.cost_usd(&pricing);
+    let jmeta_key = job_meta(result.job_id);
+
+    let tokens_used: i64 = match redis
+        .hincr(&jmeta_key, "tokens_used", turn_tokens as i64)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let cost_usd: f64 = match redis.hincr(&jmeta_key, "cost_usd", turn_cost).await {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let jmeta: BTreeMap<String, String> = redis.hgetall(&jmeta_key).await.unwrap_or_default();
+    let max_tokens: u64 = jmeta
+        .get("max_tokens")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u64::MAX);
+    let max_cost_usd: f64 = jmeta
+        .get("max_cost_usd")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(f64::MAX);
+
+    if (tokens_used as u64) > max_tokens || cost_usd > max_cost_usd {
+        if let Err(err) = abort_job(&state, result.job_id, "BUDGET_EXCEEDED").await {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "JOB_BUDGET_ABORTED" })),
+        )
+            .into_response();
+    }
+
+    let _ = sync_job_to_postgres(&mut redis, &state.pg, result.job_id, "RUNNING").await;
+
+    // Gate 2: Outcome dispatch.
+    let task_node = match load_task_node(&mut redis, result.job_id, &result.task_id).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "task node definition not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    match result.outcome {
+        WorkerOutcome::McpToolCall { .. } => unreachable!("handled above"),
+        WorkerOutcome::ExecutionError {
+            error_code,
+            message,
+            retryable,
+        } => match handle_task_failure(
+            &state,
+            result.job_id,
+            &result.task_id,
+            result.attempt,
+            retryable,
+            Some(error_code),
+            &message,
+        )
+        .await
+        {
+            Ok(next_state) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": next_state.as_str() })),
+            )
+                .into_response(),
+            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        WorkerOutcome::FinalOutput { artifacts } => {
+            let expected_keys: HashSet<&str> =
+                task_node.memory_writes.iter().map(String::as_str).collect();
+            let actual_keys: HashSet<&str> = artifacts.keys().map(String::as_str).collect();
+            if expected_keys != actual_keys {
+                let msg = format!(
+                    "SCHEMA_VIOLATION: expected memory_writes {expected_keys:?}, got {actual_keys:?}"
+                );
+                return match handle_task_failure(
+                    &state,
+                    result.job_id,
+                    &result.task_id,
+                    result.attempt,
+                    true,
+                    Some(ExecutionErrorCode::SchemaViolation),
+                    &msg,
+                )
+                .await
+                {
+                    Ok(next_state) => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "status": next_state.as_str(), "error": msg })),
+                    )
+                        .into_response(),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+            }
+
+            let expected_write_versions: BTreeMap<String, u64> = tmeta
+                .get("expected_write_versions_json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            let ts = now_ms();
+            let mut committed = BTreeMap::new();
+            for (out_key, value) in &artifacts {
+                let expected_ver = expected_write_versions.get(out_key).copied().unwrap_or(0);
+                let raw_payload = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                match cas_commit_artifact(
+                    &mut redis,
+                    &state.pg,
+                    result.job_id,
+                    out_key,
+                    expected_ver,
+                    &result.task_id,
+                    ts,
+                    &raw_payload,
+                )
+                .await
+                {
+                    Ok(CasCommitOutcome::Committed { version }) => {
+                        committed.insert(out_key.clone(), version);
+                    }
+                    Ok(CasCommitOutcome::Conflict { actual_version }) => {
+                        let msg = format!(
+                            "CAS_CONFLICT on key {out_key:?}: expected v{expected_ver}, actual v{actual_version}"
+                        );
+                        return match handle_task_failure(
+                            &state,
+                            result.job_id,
+                            &result.task_id,
+                            result.attempt,
+                            true,
+                            None,
+                            &msg,
+                        )
+                        .await
+                        {
+                            Ok(next_state) => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "status": next_state.as_str(),
+                                    "cas_conflict": true,
+                                    "key": out_key,
+                                    "expected_version": expected_ver,
+                                    "actual_version": actual_version,
+                                })),
+                            )
+                                .into_response(),
+                            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                        };
+                    }
+                    Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+
+            // Full commit succeeded -> mark task COMPLETED and unlock downstream children.
+            if let Err(err) = redis::pipe()
+                .atomic()
+                .hset(&tkey, "state", TaskState::Completed.as_str())
+                .hdel(&tkey, "worker_id")
+                .query_async::<()>(&mut redis)
+                .await
+            {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+            }
+
+            let children: Vec<String> = redis
+                .smembers(job_children(result.job_id, &result.task_id))
+                .await
+                .unwrap_or_default();
+            let mut unlocked = Vec::new();
+            for child in children {
+                let remaining: i64 = match redis.decr(task_deps(result.job_id, &child), 1i64).await
+                {
+                    Ok(v) => v,
+                    Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                };
+                if remaining == 0 {
+                    let ckey = task_state(result.job_id, &child);
+                    let cstate: Option<String> = redis.hget(&ckey, "state").await.unwrap_or(None);
+                    if cstate.as_deref() != Some(TaskState::Pending.as_str()) {
+                        continue;
+                    }
+                    if let Ok(Some(child_node)) =
+                        load_task_node(&mut redis, result.job_id, &child).await
+                    {
+                        let member = task_member(result.job_id, &child);
+                        let score = runq_score(child_node.priority, now_ms());
+                        let _: () = redis::pipe()
+                            .atomic()
+                            .hset(&ckey, "state", TaskState::Ready.as_str())
+                            .zadd(run_queue(child_node.capability), member, score)
+                            .query_async(&mut redis)
+                            .await
+                            .unwrap_or(());
+                        unlocked.push(child);
+                    }
+                }
+            }
+
+            if !unlocked.is_empty() {
+                state.dispatch_notify.notify_waiters();
+            }
+
+            if let Err(err) = reconcile_job_status(&state, result.job_id).await {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            }
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "COMPLETED",
+                    "committed_versions": committed,
+                    "unlocked_tasks": unlocked,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Builds a stateless router exposing only `/healthz` and `/v1/dags/validate` (for unit tests).
+pub fn build_validation_router() -> Router {
     Router::new()
-        .route("/healthz", get(healthz))
+        .route("/healthz", get(healthz_static))
         .route("/v1/dags/validate", post(validate_dag_handler))
+}
+
+/// Builds the full `v0.2.0` kernel HTTP router backed by Redis and PostgreSQL.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz_live))
+        .route("/v1/dags/validate", post(validate_dag_handler))
+        .route("/v1/cores", get(list_cores_handler))
+        .route("/v1/cores/register", post(register_core_handler))
+        .route(
+            "/v1/cores/{worker_id}/heartbeat",
+            post(heartbeat_core_handler),
+        )
+        .route("/v1/cores/{worker_id}", delete(delete_core_handler))
+        .route("/v1/cores/{worker_id}/next", get(next_task_handler))
+        .route("/v1/jobs", post(submit_job_handler))
+        .route("/v1/jobs/{job_id}", get(get_job_handler))
+        .route("/v1/tasks/result", post(submit_task_result_handler))
+        .with_state(state)
 }

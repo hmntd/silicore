@@ -1,8 +1,12 @@
-use silicore_dag::CapabilityClass;
+use std::collections::BTreeMap;
+
+use silicore_dag::{CapabilityClass, MemorySliceRef, RetryPolicy, TaskNode};
 use silicore_mem::{
-    CAS_COMMIT_LUA, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier, TELEMETRY_GLOBAL_STREAM,
-    TELEMETRY_SEQ_KEY, continuation_frame, core_affinity, core_lease, core_meta, core_pool,
-    io_pending, io_results, job_events, job_meta, l3_artifact, mcp_ratelimit, mcp_server_state,
+    ACTIVE_JOBS_KEY, AssemblyError, CAS_COMMIT_LUA, L3_INLINE_MAX_BYTES, L3MemoryRecord,
+    MemoryTier, RETRY_QUEUE_KEY, ResolvedSlice, SYSTEM_HEADER_TOKENS, TELEMETRY_GLOBAL_STREAM,
+    TELEMETRY_SEQ_KEY, assemble_l1_from_resolved, continuation_frame, core_affinity, core_inbox,
+    core_lease, core_meta, core_pool, core_running, io_pending, io_results, job_children,
+    job_events, job_mem_keys, job_meta, job_nodes, l3_artifact, mcp_ratelimit, mcp_server_state,
     mcp_server_tools, mcp_spill_key, run_queue, task_deps, task_state, truncate_deterministic,
 };
 use uuid::Uuid;
@@ -71,6 +75,112 @@ fn redis_key_formatters_match_rfcs() {
     assert_eq!(mcp_server_tools("fs"), "silicore:mcp:server:fs:tools");
     assert_eq!(mcp_ratelimit("fs"), "silicore:mcp:ratelimit:fs");
     assert_eq!(mcp_spill_key("t1", "call_01"), "sys.mcp_spill.t1.call_01");
+    assert_eq!(RETRY_QUEUE_KEY, "silicore:retryq");
+    assert_eq!(ACTIVE_JOBS_KEY, "silicore:jobs:active");
+    assert_eq!(
+        core_running(worker_id),
+        "silicore:core:019b4b20-1a4f-7000-8000-000000000042:running"
+    );
+    assert_eq!(
+        core_inbox(worker_id),
+        "silicore:core:019b4b20-1a4f-7000-8000-000000000042:inbox"
+    );
+    assert_eq!(
+        job_nodes(job_id),
+        "silicore:job:019b4a10-7c2e-7000-8000-000000000001:nodes"
+    );
+    assert_eq!(
+        job_children(job_id, "root"),
+        "silicore:job:019b4a10-7c2e-7000-8000-000000000001:children:root"
+    );
+    assert_eq!(
+        job_mem_keys(job_id),
+        "silicore:job:019b4a10-7c2e-7000-8000-000000000001:mem_keys"
+    );
+}
+
+#[test]
+fn l1_assembly_enforces_budget_truncation_and_required_slices() {
+    let job_id = Uuid::parse_str("019b4a10-7c2e-7000-8000-000000000001").unwrap();
+    let task = TaskNode {
+        id: "summarize".to_owned(),
+        capability: CapabilityClass::Reasoning,
+        priority: 100,
+        depends_on: vec![],
+        instruction: "Summarize the slices deterministically".to_owned(),
+        memory_reads: vec![
+            MemorySliceRef {
+                key: "doc.big".to_owned(),
+                max_tokens: 10,
+                required: true,
+            },
+            MemorySliceRef {
+                key: "doc.optional".to_owned(),
+                max_tokens: 10,
+                required: false,
+            },
+        ],
+        memory_writes: vec!["out.summary".to_owned()],
+        mcp_permissions: vec![],
+        timeout_ms: 10_000,
+        retry_policy: RetryPolicy::default(),
+    };
+
+    // Overflow when reserved_output_tokens + static exceeds max_l1_tokens.
+    let err = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        SYSTEM_HEADER_TOKENS as u32 + 100,
+        100,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
+
+    // Missing required slice fails.
+    let err = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        4096,
+        512,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        AssemblyError::MissingRequiredSlice("doc.big".to_owned())
+    );
+
+    // Valid assembly truncates 20 tokens down to 10 (60/40) and skips missing optional slice.
+    let mut resolved = BTreeMap::new();
+    let content = (1..=20)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    resolved.insert(
+        "doc.big".to_owned(),
+        ResolvedSlice {
+            version: 3,
+            payload: content,
+        },
+    );
+    let mut expected_writes = BTreeMap::new();
+    expected_writes.insert("out.summary".to_owned(), 0);
+
+    let frame =
+        assemble_l1_from_resolved(job_id, &task, 1, 4096, 512, &resolved, expected_writes).unwrap();
+    assert_eq!(frame.slices.len(), 1);
+    assert_eq!(frame.read_versions.get("doc.big"), Some(&3));
+    assert_eq!(frame.expected_write_versions.get("out.summary"), Some(&0));
+    assert!(
+        frame.slices[0]
+            .content
+            .contains("[SILICORE_MMU_TRUNCATED: omitted 10 tokens of key=\"doc.big\" v3]")
+    );
 }
 
 #[test]

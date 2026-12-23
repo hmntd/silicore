@@ -1,7 +1,11 @@
 use std::env;
 
 use silicore_kernel::build_router;
+use silicore_kernel::scheduler::spawn_background_tasks;
+use silicore_kernel::state::{AppState, KernelConfig};
+use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -14,12 +18,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let bind_addr = env::var("SILICORE_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+    let database_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://silicore:silicore@127.0.0.1:5432/silicore".to_owned());
+
+    let redis_client = redis::Client::open(redis_url.as_str())?;
+    let redis = redis_client.get_connection_manager().await?;
+
+    let pg = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await?;
+
+    let state = AppState::new(redis, pg, KernelConfig::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bg_tasks = spawn_background_tasks(state.clone(), shutdown_rx);
+
     let listener = TcpListener::bind(&bind_addr).await?;
     info!(%bind_addr, version = env!("CARGO_PKG_VERSION"), "silicore-kernel listening");
 
-    axum::serve(listener, build_router())
+    axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    let _ = shutdown_tx.send(true);
+    for handle in bg_tasks {
+        let _ = handle.await;
+    }
 
     Ok(())
 }

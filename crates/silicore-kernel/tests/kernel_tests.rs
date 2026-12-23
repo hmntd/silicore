@@ -7,7 +7,10 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use silicore_dag::CapabilityClass;
-use silicore_kernel::build_router;
+use silicore_kernel::build_validation_router;
+use silicore_kernel::scheduler::{
+    CoreCandidate, compute_backoff_ms, runq_score, select_core_for_job, should_escalate_capability,
+};
 use silicore_kernel::telemetry::{EventCategory, EventType, KernelTelemetryEvent, Severity};
 use silicore_kernel::worker::{
     CorePricing, CoreRegistration, CoreRegistrationError, ExecutionErrorCode, McpToolCall,
@@ -267,7 +270,7 @@ fn core_registration_validate_enforces_rfc002_bounds() {
 
 #[tokio::test]
 async fn http_healthz_returns_200_with_version() {
-    let app = build_router();
+    let app = build_validation_router();
     let response = app
         .oneshot(
             Request::builder()
@@ -319,7 +322,7 @@ async fn http_validate_dag_accepts_valid_and_rejects_cyclic_and_malformed() {
         ]
     });
 
-    let app = build_router();
+    let app = build_validation_router();
     let resp = app
         .clone()
         .oneshot(
@@ -402,4 +405,110 @@ async fn http_validate_dag_accepts_valid_and_rejects_cyclic_and_malformed() {
     let body_bad = resp_bad.into_body().collect().await.unwrap().to_bytes();
     let json_bad: Value = serde_json::from_slice(&body_bad).unwrap();
     assert!(json_bad["error"].is_string());
+}
+
+#[test]
+fn runq_score_preserves_priority_and_fifo_precision() {
+    let t1 = 1_798_000_000_000u64;
+    let t2 = t1 + 1; // 1 ms later
+
+    // Higher priority always strictly outranks lower priority even if queued much later.
+    assert!(runq_score(101, t1 + 86_400_000) > runq_score(100, t1));
+    assert!(runq_score(255, t1 + 100_000_000) > runq_score(254, t1));
+    assert!(runq_score(1, t2) > runq_score(0, t1));
+
+    // Equal priority preserves exact millisecond FIFO ordering (earlier ready_ts has higher score).
+    assert!(runq_score(100, t1) > runq_score(100, t2));
+    assert!(runq_score(255, t1) > runq_score(255, t2));
+}
+
+#[test]
+fn capability_escalation_and_backoff_rules() {
+    assert_eq!(compute_backoff_ms(500, 1), 500);
+    assert_eq!(compute_backoff_ms(500, 2), 1000);
+    assert_eq!(compute_backoff_ms(500, 3), 2000);
+
+    // Must not escalate on first failure or non-reasoning errors.
+    assert_eq!(
+        should_escalate_capability(
+            1,
+            Some(ExecutionErrorCode::SchemaViolation),
+            Some(CapabilityClass::Reasoning)
+        ),
+        None
+    );
+    assert_eq!(
+        should_escalate_capability(
+            2,
+            Some(ExecutionErrorCode::RateLimited),
+            Some(CapabilityClass::Reasoning)
+        ),
+        None
+    );
+    // Escalates after 2 schema-violation or refusal failures.
+    assert_eq!(
+        should_escalate_capability(
+            2,
+            Some(ExecutionErrorCode::SchemaViolation),
+            Some(CapabilityClass::Reasoning)
+        ),
+        Some(CapabilityClass::Reasoning)
+    );
+    assert_eq!(
+        should_escalate_capability(
+            3,
+            Some(ExecutionErrorCode::ModelRefusal),
+            Some(CapabilityClass::Reasoning)
+        ),
+        Some(CapabilityClass::Reasoning)
+    );
+}
+
+#[test]
+fn select_core_prefers_cache_affinity_load_ratio_and_excludes_draining() {
+    let job_id = Uuid::now_v7();
+    let w_busy_affinity = Uuid::parse_str("00000000-0000-7000-8000-000000000001").unwrap();
+    let w_idle_cold = Uuid::parse_str("00000000-0000-7000-8000-000000000002").unwrap();
+    let w_draining = Uuid::parse_str("00000000-0000-7000-8000-000000000003").unwrap();
+
+    let candidates = vec![
+        CoreCandidate {
+            worker_id: w_idle_cold,
+            active_threads: 0,
+            max_concurrent_threads: 4,
+            drain_mode: false,
+            max_l1_tokens: 32_768,
+            reserved_output_tokens: 4096,
+            affinity_jobs: vec![],
+        },
+        CoreCandidate {
+            worker_id: w_busy_affinity,
+            active_threads: 2,
+            max_concurrent_threads: 4,
+            drain_mode: false,
+            max_l1_tokens: 32_768,
+            reserved_output_tokens: 4096,
+            affinity_jobs: vec![job_id],
+        },
+        CoreCandidate {
+            worker_id: w_draining,
+            active_threads: 0,
+            max_concurrent_threads: 4,
+            drain_mode: true,
+            max_l1_tokens: 32_768,
+            reserved_output_tokens: 4096,
+            affinity_jobs: vec![job_id],
+        },
+    ];
+
+    assert_eq!(
+        select_core_for_job(&candidates, job_id),
+        Some(w_busy_affinity)
+    );
+
+    let other_job = Uuid::now_v7();
+    assert_eq!(
+        select_core_for_job(&candidates, other_job),
+        Some(w_idle_cold)
+    );
 }

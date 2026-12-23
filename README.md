@@ -105,10 +105,27 @@ flowchart TD
 
 ---
 
+## Quickstart (`v0.2`)
+
+Start the local Redis and PostgreSQL (`pgvector`) backing stores, run the kernel daemon, and execute the end-to-end diamond DAG smoke test:
+
+```bash
+# 1. Start Redis 7.4 and PostgreSQL 17 (with pgvector + schema init)
+docker compose up -d
+
+# 2. Run the deterministic scheduler daemon (reads REDIS_URL / DATABASE_URL / SILICORE_BIND_ADDR)
+cargo run --bin silicore-kernel
+
+# 3. Or run the full end-to-end smoke test (starts backing stores, kernel, and heterogeneous mock workers)
+./scripts/smoke-test-v0.2.sh
+```
+
+---
+
 ## Roadmap
 
 - [x] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
-- [ ] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
+- [x] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
 - [ ] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, and async MCP peripheral execution with thread suspension.
 - [ ] **v0.4 — Benchmarks & Live Demo:** Side-by-side latency, token-cost, and concurrency benchmarks against standard Manager-LLM loops, plus a live "Task Manager" observability UI.
 
