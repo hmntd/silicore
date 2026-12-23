@@ -1,6 +1,6 @@
 # RFC-002: Core Worker Protocol, L1 Assembly & Output Contracts
 
-* **Status:** Draft
+* **Status:** Implemented (v0.2)
 * **Version:** `0.1.0`
 * **Target Milestone:** `v0.1 — RFC & Architecture Spec`
 * **Depends On:** `RFC-001 (Core Runtime Architecture)`

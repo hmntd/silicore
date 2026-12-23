@@ -1,6 +1,6 @@
 # RFC-001: Silicore Core Runtime Architecture
 
-* **Status:** Draft
+* **Status:** Implemented (v0.2)
 * **Version:** `0.1.0`
 * **Target Milestone:** `v0.1 — RFC & Architecture Spec`
 * **Core Components:** Task DAG Schema, Deterministic Scheduler State Machine, Versioned L3 Memory Protocol

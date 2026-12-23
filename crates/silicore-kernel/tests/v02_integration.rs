@@ -3,6 +3,9 @@ use std::env;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
 use redis::AsyncCommands;
 use serde_json::{Value, json};
 use silicore_dag::{CapabilityClass, GlobalBudget, MemorySliceRef, RetryPolicy, TaskDag, TaskNode};
@@ -10,13 +13,17 @@ use silicore_kernel::build_router;
 use silicore_kernel::scheduler::spawn_background_tasks;
 use silicore_kernel::state::{AppState, KernelConfig, now_ms};
 use silicore_kernel::worker::{
-    CoreHealth, CoreHeartbeat, CorePricing, CoreRegistration, SupportedFeatures, TokenUsage,
-    WorkerExecutionResult, WorkerOutcome,
+    CoreHealth, CoreHeartbeat, CorePricing, CoreRegistration, ExecutionErrorCode,
+    SupportedFeatures, TokenUsage, WorkerExecutionResult, WorkerOutcome,
 };
-use silicore_mem::{L1Frame, L3_INLINE_MAX_BYTES, l3_artifact};
+use silicore_mem::{
+    L1Frame, L3_INLINE_MAX_BYTES, core_affinity, core_inbox, core_lease, core_meta, core_pool,
+    core_running, l3_artifact,
+};
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, MutexGuard, watch};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 fn test_mutex() -> &'static Mutex<()> {
@@ -828,9 +835,35 @@ async fn ram_page_out_and_page_in_over_64kb() {
             .contains(big_tokens.last().unwrap())
     );
 
+    // Complete consumer so the job ends cleanly in COMPLETED state.
+    let mut cons_arts = BTreeMap::new();
+    cons_arts.insert("blob.summary".to_owned(), json!("truncated-ok"));
+    let c_resp = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "consumer".to_owned(),
+            worker_id: w,
+            attempt: f_cons.attempt,
+            usage: TokenUsage {
+                prompt_tokens: 100,
+                cached_tokens: 0,
+                completion_tokens: 20,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::FinalOutput {
+                artifacts: cons_arts,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), reqwest::StatusCode::OK);
+
     let _ = h
         .client
-        .delete(format!("{}/v1/cores/{w}?force=true", h.base_url))
+        .delete(format!("{}/v1/cores/{w}", h.base_url))
         .send()
         .await;
     h.shutdown().await;
@@ -1104,6 +1137,1122 @@ async fn budget_gate_aborts_job_and_cancels_remaining_nodes() {
     let (pg_status,): (String,) =
         sqlx::query_as("SELECT status FROM silicore_jobs WHERE job_id = $1")
             .bind(job_id)
+            .fetch_one(&h.state.pg)
+            .await
+            .unwrap();
+    assert_eq!(pg_status, "FAILED");
+
+    let _ = h
+        .client
+        .delete(format!("{}/v1/cores/{w}", h.base_url))
+        .send()
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn healthz_returns_503_when_backing_store_unreachable() {
+    let _guard = test_mutex().lock().await;
+    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+    let redis = redis::Client::open(redis_url.as_str())
+        .expect("valid redis url")
+        .get_connection_manager()
+        .await
+        .expect("connect to redis");
+
+    let bad_pg = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://silicore:silicore@127.0.0.1:1/silicore")
+        .expect("lazy pool creation should succeed");
+
+    let state = AppState::new(redis, bad_pg, KernelConfig::default());
+    let app = build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "degraded");
+    assert_eq!(json["redis"], "ok");
+    assert!(
+        json["postgres"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("error:"))
+    );
+}
+
+#[tokio::test]
+async fn core_lifecycle_registration_heartbeat_drain_deregister_and_next_polling() {
+    let h = TestHarness::start(KernelConfig {
+        dispatch_poll_ms: 25,
+        ..KernelConfig::default()
+    })
+    .await;
+
+    // 1. Invalid registration returns 422.
+    let w = Uuid::now_v7();
+    let invalid_reg = CoreRegistration {
+        worker_id: w,
+        capability: CapabilityClass::FastExtract,
+        provider: "test".to_owned(),
+        model_id: "bad-core".to_owned(),
+        max_concurrent_threads: 0,
+        max_l1_tokens: 32_768,
+        reserved_output_tokens: 4_096,
+        pricing: cheap_pricing(),
+        supported_features: SupportedFeatures {
+            strict_json_schema: true,
+            tool_calling: false,
+            prompt_caching: true,
+        },
+    };
+    let bad_resp = h
+        .client
+        .post(format!("{}/v1/cores/register", h.base_url))
+        .json(&invalid_reg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Valid registration returns 201 and sets PX 6000 lease TTL.
+    h.register_core(w, CapabilityClass::FastExtract, cheap_pricing())
+        .await;
+    let mut redis = h.state.redis.clone();
+    let pttl: i64 = redis::cmd("PTTL")
+        .arg(core_lease(w))
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert!(pttl > 0 && pttl <= 6_000, "unexpected lease PTTL: {pttl}");
+
+    // 3. GET /v1/cores returns core grouped by CapabilityClass.
+    let cores: Value = h
+        .client
+        .get(format!("{}/v1/cores", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fast_list = cores["fast_extract"].as_array().unwrap();
+    assert_eq!(fast_list.len(), 1);
+    assert_eq!(fast_list[0]["worker_id"], w.to_string());
+    assert_eq!(fast_list[0]["active_threads"], 0);
+    assert_eq!(fast_list[0]["max_concurrent_threads"], 4);
+    assert_eq!(fast_list[0]["drain_mode"], false);
+    assert_eq!(fast_list[0]["model_id"], "test-fast_extract");
+    assert!(fast_list[0]["avg_ttft_ms"].is_number());
+
+    // 4. Unknown worker heartbeat and /next return 404; idle registered worker returns 204.
+    let unknown = Uuid::now_v7();
+    let hb_404 = h
+        .client
+        .post(format!("{}/v1/cores/{unknown}/heartbeat", h.base_url))
+        .json(&CoreHeartbeat {
+            worker_id: unknown,
+            timestamp_ms: now_ms(),
+            active_threads: 0,
+            drain_mode: false,
+            health: CoreHealth {
+                upstream_error_rate_1m: 0.0,
+                avg_ttft_ms: 10,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let next_404 = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{unknown}/next?timeout_ms=100",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let next_204 = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=100", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next_204.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // 5. Heartbeat with drain_mode=true blocks dispatch of new work.
+    let hb_drain = h
+        .client
+        .post(format!("{}/v1/cores/{w}/heartbeat", h.base_url))
+        .json(&CoreHeartbeat {
+            worker_id: w,
+            timestamp_ms: now_ms(),
+            active_threads: 0,
+            drain_mode: true,
+            health: CoreHealth {
+                upstream_error_rate_1m: 0.0,
+                avg_ttft_ms: 55,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_drain.status(), reqwest::StatusCode::OK);
+
+    let job_id = Uuid::now_v7();
+    let dag = TaskDag {
+        job_id,
+        goal: "Drain and delete lifecycle test".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 10_000,
+            max_wall_time_ms: 30_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![TaskNode {
+            id: "drain_task".to_owned(),
+            capability: CapabilityClass::FastExtract,
+            priority: 100,
+            depends_on: vec![],
+            instruction: "run after undrain".to_owned(),
+            memory_reads: vec![],
+            memory_writes: vec!["drain.out".to_owned()],
+            mcp_permissions: vec![],
+            timeout_ms: 10_000,
+            retry_policy: RetryPolicy::default(),
+        }],
+    };
+    let submit = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), reqwest::StatusCode::ACCEPTED);
+
+    let still_204 = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=250", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_204.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // 6. Undrain -> task dispatched -> DELETE returns 409 while active_threads > 0.
+    let hb_resume = h
+        .client
+        .post(format!("{}/v1/cores/{w}/heartbeat", h.base_url))
+        .json(&CoreHeartbeat {
+            worker_id: w,
+            timestamp_ms: now_ms(),
+            active_threads: 0,
+            drain_mode: false,
+            health: CoreHealth {
+                upstream_error_rate_1m: 0.0,
+                avg_ttft_ms: 40,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_resume.status(), reqwest::StatusCode::OK);
+
+    let frame: L1Frame = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=2000", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(frame.task_id, "drain_task");
+
+    let del_409 = h
+        .client
+        .delete(format!("{}/v1/cores/{w}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_409.status(), reqwest::StatusCode::CONFLICT);
+
+    // Complete task -> DELETE returns 204 and cleans up all Redis core keys.
+    let mut arts = BTreeMap::new();
+    arts.insert("drain.out".to_owned(), json!("ok"));
+    let res = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "drain_task".to_owned(),
+            worker_id: w,
+            attempt: frame.attempt,
+            usage: TokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 0,
+                completion_tokens: 10,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::FinalOutput { artifacts: arts },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+
+    let del_204 = h
+        .client
+        .delete(format!("{}/v1/cores/{w}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_204.status(), reqwest::StatusCode::NO_CONTENT);
+
+    for key in [
+        core_meta(w),
+        core_lease(w),
+        core_affinity(w),
+        core_inbox(w),
+        core_running(w),
+    ] {
+        let exists: bool = redis.exists(&key).await.unwrap();
+        assert!(!exists, "expected Redis key to be deleted: {key}");
+    }
+    let in_pool: bool = redis
+        .sismember(core_pool(CapabilityClass::FastExtract), w.to_string())
+        .await
+        .unwrap();
+    assert!(!in_pool, "worker must be removed from capability pool");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn job_admission_initial_context_contract_enforcement_and_escalation() {
+    let h = TestHarness::start(KernelConfig {
+        sweeper_interval_ms: 50,
+        dispatch_poll_ms: 25,
+        ..KernelConfig::default()
+    })
+    .await;
+
+    // 1. Cyclic DAG rejected with 422 on POST /v1/jobs.
+    let cyclic = TaskDag {
+        job_id: Uuid::now_v7(),
+        goal: "Invalid cycle".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 5_000,
+            max_wall_time_ms: 10_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![
+            TaskNode {
+                id: "a".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec!["b".to_owned()],
+                instruction: "a".to_owned(),
+                memory_reads: vec![],
+                memory_writes: vec![],
+                mcp_permissions: vec![],
+                timeout_ms: 5_000,
+                retry_policy: RetryPolicy::default(),
+            },
+            TaskNode {
+                id: "b".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec!["a".to_owned()],
+                instruction: "b".to_owned(),
+                memory_reads: vec![],
+                memory_writes: vec![],
+                mcp_permissions: vec![],
+                timeout_ms: 5_000,
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    let bad_job = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&cyclic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_job.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Register heterogeneous fast + reasoning cores.
+    let w_fast = Uuid::now_v7();
+    let w_reason = Uuid::now_v7();
+    h.register_core(w_fast, CapabilityClass::FastExtract, cheap_pricing())
+        .await;
+    h.register_core(w_reason, CapabilityClass::Reasoning, reasoning_pricing())
+        .await;
+
+    let mut initial_context = BTreeMap::new();
+    initial_context.insert("seed.small".to_owned(), json!("hello world"));
+    let huge_seed = "s".repeat(L3_INLINE_MAX_BYTES + 2048);
+    initial_context.insert("seed.huge".to_owned(), json!(huge_seed));
+
+    let job_id = Uuid::now_v7();
+    let dag = TaskDag {
+        job_id,
+        goal: "Initial context + contract enforcement + escalation".to_owned(),
+        initial_context,
+        global_budget: GlobalBudget {
+            max_tokens: 100_000,
+            max_wall_time_ms: 30_000,
+            max_cost_usd: 5.0,
+        },
+        nodes: vec![
+            TaskNode {
+                id: "step_1".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec![],
+                instruction: "extract from seeds".to_owned(),
+                memory_reads: vec![
+                    MemorySliceRef {
+                        key: "seed.small".to_owned(),
+                        max_tokens: 64,
+                        required: true,
+                    },
+                    MemorySliceRef {
+                        key: "seed.huge".to_owned(),
+                        max_tokens: 64,
+                        required: true,
+                    },
+                ],
+                memory_writes: vec!["s1.out".to_owned()],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy {
+                    max_attempts: 3,
+                    backoff_ms: 50,
+                    escalate_capability: Some(CapabilityClass::Reasoning),
+                },
+            },
+            TaskNode {
+                id: "step_2".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec!["step_1".to_owned()],
+                instruction: "consume s1".to_owned(),
+                memory_reads: vec![MemorySliceRef {
+                    key: "s1.out".to_owned(),
+                    max_tokens: 64,
+                    required: true,
+                }],
+                memory_writes: vec!["s2.out".to_owned()],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+
+    let submit = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Assert initial_context seeding tiers (L3 for small, RAM for >64 KB).
+    let mut redis = h.state.redis.clone();
+    let small_tier: String = redis
+        .hget(l3_artifact(job_id, "seed.small"), "tier")
+        .await
+        .unwrap();
+    let huge_tier: String = redis
+        .hget(l3_artifact(job_id, "seed.huge"), "tier")
+        .await
+        .unwrap();
+    assert_eq!(small_tier, "L3");
+    assert_eq!(huge_tier, "RAM");
+    let (pg_huge_len,): (i32,) = sqlx::query_as(
+        "SELECT length(payload) FROM silicore_artifacts WHERE job_id = $1 AND artifact_key = 'seed.huge' AND version = 1",
+    )
+    .bind(job_id)
+    .fetch_one(&h.state.pg)
+    .await
+    .unwrap();
+    assert_eq!(pg_huge_len as usize, huge_seed.len());
+
+    // Pull attempt 1 on fast worker; verify seeded reads appear in L1Frame.
+    let f1: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{w_fast}/next?timeout_ms=3000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f1.attempt, 1);
+    assert_eq!(f1.read_versions.get("seed.small"), Some(&1));
+    assert_eq!(f1.read_versions.get("seed.huge"), Some(&1));
+    assert_eq!(f1.slices.len(), 2);
+
+    // Wrong worker_id and wrong attempt both return 409 Conflict.
+    let wrong_worker = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_1".to_owned(),
+            worker_id: w_reason,
+            attempt: 1,
+            usage: TokenUsage {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                completion_tokens: 5,
+                latency_ms: 5,
+            },
+            outcome: WorkerOutcome::FinalOutput {
+                artifacts: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_worker.status(), reqwest::StatusCode::CONFLICT);
+
+    let wrong_attempt = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_1".to_owned(),
+            worker_id: w_fast,
+            attempt: 99,
+            usage: TokenUsage {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                completion_tokens: 5,
+                latency_ms: 5,
+            },
+            outcome: WorkerOutcome::FinalOutput {
+                artifacts: BTreeMap::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_attempt.status(), reqwest::StatusCode::CONFLICT);
+
+    // Attempt 1: undeclared artifact key triggers SCHEMA_VIOLATION -> RETRY_WAIT without commit.
+    let mut bad_arts = BTreeMap::new();
+    bad_arts.insert("undeclared.key".to_owned(), json!("nope"));
+    let r1 = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_1".to_owned(),
+            worker_id: w_fast,
+            attempt: 1,
+            usage: TokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 0,
+                completion_tokens: 10,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::FinalOutput {
+                artifacts: bad_arts,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+    let r1_json: Value = r1.json().await.unwrap();
+    assert_eq!(r1_json["status"], "RETRY_WAIT");
+    let s1_exists: bool = redis.exists(l3_artifact(job_id, "s1.out")).await.unwrap();
+    assert!(!s1_exists, "invalid write-set must not commit to L3");
+
+    // Attempt 2: SchemaViolation error triggers capability escalation to reasoning pool.
+    let f2: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{w_fast}/next?timeout_ms=3000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f2.attempt, 2);
+
+    let r2 = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_1".to_owned(),
+            worker_id: w_fast,
+            attempt: 2,
+            usage: TokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 0,
+                completion_tokens: 10,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::ExecutionError {
+                error_code: ExecutionErrorCode::SchemaViolation,
+                message: "malformed output".to_owned(),
+                retryable: true,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+    let r2_json: Value = r2.json().await.unwrap();
+    assert_eq!(r2_json["status"], "RETRY_WAIT");
+
+    // Attempt 3 MUST be dispatched to the escalated reasoning core!
+    let f3: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{w_reason}/next?timeout_ms=3000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f3.task_id, "step_1");
+    assert_eq!(f3.attempt, 3);
+
+    let mut s1_arts = BTreeMap::new();
+    s1_arts.insert("s1.out".to_owned(), json!("escalated-success"));
+    let r3 = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_1".to_owned(),
+            worker_id: w_reason,
+            attempt: 3,
+            usage: TokenUsage {
+                prompt_tokens: 100,
+                cached_tokens: 0,
+                completion_tokens: 20,
+                latency_ms: 20,
+            },
+            outcome: WorkerOutcome::FinalOutput { artifacts: s1_arts },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), reqwest::StatusCode::OK);
+
+    // Complete step_2 on fast worker.
+    let f_s2: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{w_fast}/next?timeout_ms=3000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f_s2.task_id, "step_2");
+    let mut s2_arts = BTreeMap::new();
+    s2_arts.insert("s2.out".to_owned(), json!("done"));
+    let rs2 = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id,
+            task_id: "step_2".to_owned(),
+            worker_id: w_fast,
+            attempt: f_s2.attempt,
+            usage: TokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 0,
+                completion_tokens: 10,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::FinalOutput { artifacts: s2_arts },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rs2.status(), reqwest::StatusCode::OK);
+
+    let status: Value = h
+        .client
+        .get(format!("{}/v1/jobs/{job_id}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "COMPLETED");
+
+    let _ = h
+        .client
+        .delete(format!("{}/v1/cores/{w_fast}", h.base_url))
+        .send()
+        .await;
+    let _ = h
+        .client
+        .delete(format!("{}/v1/cores/{w_reason}", h.base_url))
+        .send()
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn l1_overflow_and_retry_exhausted_reaper_cascade() {
+    // Part A: L1 ContextBudgetExceeded fails node and cascades CANCELLED downstream.
+    let h = TestHarness::start(KernelConfig {
+        lease_ttl_ms: 500,
+        reaper_interval_ms: 120,
+        sweeper_interval_ms: 100,
+        dispatch_poll_ms: 25,
+    })
+    .await;
+
+    let w_tight = Uuid::now_v7();
+    let reg = CoreRegistration {
+        worker_id: w_tight,
+        capability: CapabilityClass::FastExtract,
+        provider: "test".to_owned(),
+        model_id: "tight-l1".to_owned(),
+        max_concurrent_threads: 2,
+        max_l1_tokens: 2560,
+        reserved_output_tokens: 512,
+        pricing: cheap_pricing(),
+        supported_features: SupportedFeatures {
+            strict_json_schema: true,
+            tool_calling: false,
+            prompt_caching: false,
+        },
+    };
+    let resp = h
+        .client
+        .post(format!("{}/v1/cores/register", h.base_url))
+        .json(&reg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+
+    let overflow_job = Uuid::now_v7();
+    let big_instruction = vec!["word"; 2100].join(" ");
+    let overflow_dag = TaskDag {
+        job_id: overflow_job,
+        goal: "L1 overflow cascade test".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 50_000,
+            max_wall_time_ms: 30_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![
+            TaskNode {
+                id: "overflow_node".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec![],
+                instruction: big_instruction,
+                memory_reads: vec![],
+                memory_writes: vec!["ov.out".to_owned()],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+            TaskNode {
+                id: "downstream_node".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec!["overflow_node".to_owned()],
+                instruction: "never runs".to_owned(),
+                memory_reads: vec![MemorySliceRef {
+                    key: "ov.out".to_owned(),
+                    max_tokens: 64,
+                    required: true,
+                }],
+                memory_writes: vec![],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    let submit = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&overflow_dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), reqwest::StatusCode::ACCEPTED);
+
+    let mut ov_status = json!({});
+    for _ in 0..40 {
+        ov_status = h
+            .client
+            .get(format!("{}/v1/jobs/{overflow_job}", h.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ov_status["status"] == "FAILED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ov_status["status"], "FAILED");
+    let nodes: BTreeMap<&str, &Value> = ov_status["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap(), n))
+        .collect();
+    assert_eq!(nodes["overflow_node"]["state"], "FAILED");
+    assert!(
+        nodes["overflow_node"]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("ERR_L1_OVERFLOW")
+    );
+    assert_eq!(nodes["downstream_node"]["state"], "CANCELLED");
+
+    // Part B: Dead-core reaper with max_attempts=1 fails task and cascades CANCELLED.
+    let dead_w = Uuid::now_v7();
+    h.register_core(dead_w, CapabilityClass::Reasoning, reasoning_pricing())
+        .await;
+    let reaper_job = Uuid::now_v7();
+    let reaper_dag = TaskDag {
+        job_id: reaper_job,
+        goal: "Reaper terminal cascade test".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 50_000,
+            max_wall_time_ms: 30_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![
+            TaskNode {
+                id: "fragile".to_owned(),
+                capability: CapabilityClass::Reasoning,
+                priority: 100,
+                depends_on: vec![],
+                instruction: "no retries".to_owned(),
+                memory_reads: vec![],
+                memory_writes: vec!["fr.out".to_owned()],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy {
+                    max_attempts: 1,
+                    backoff_ms: 50,
+                    escalate_capability: None,
+                },
+            },
+            TaskNode {
+                id: "child".to_owned(),
+                capability: CapabilityClass::Reasoning,
+                priority: 100,
+                depends_on: vec!["fragile".to_owned()],
+                instruction: "cancelled on parent fail".to_owned(),
+                memory_reads: vec![MemorySliceRef {
+                    key: "fr.out".to_owned(),
+                    max_tokens: 64,
+                    required: true,
+                }],
+                memory_writes: vec![],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    let rsubmit = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&reaper_dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rsubmit.status(), reqwest::StatusCode::ACCEPTED);
+
+    let f: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{dead_w}/next?timeout_ms=3000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f.task_id, "fragile");
+    assert_eq!(f.attempt, 1);
+
+    let mut r_status = json!({});
+    for _ in 0..40 {
+        r_status = h
+            .client
+            .get(format!("{}/v1/jobs/{reaper_job}", h.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if r_status["status"] == "FAILED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(r_status["status"], "FAILED");
+    let rnodes: BTreeMap<&str, &Value> = r_status["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap(), n))
+        .collect();
+    assert_eq!(rnodes["fragile"]["state"], "FAILED");
+    assert_eq!(rnodes["child"]["state"], "CANCELLED");
+
+    let (pg_status,): (String,) =
+        sqlx::query_as("SELECT status FROM silicore_jobs WHERE job_id = $1")
+            .bind(reaper_job)
+            .fetch_one(&h.state.pg)
+            .await
+            .unwrap();
+    assert_eq!(pg_status, "FAILED");
+
+    let _ = h
+        .client
+        .delete(format!("{}/v1/cores/{w_tight}", h.base_url))
+        .send()
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn sweeper_enforces_task_timeout_and_job_deadline() {
+    let h = TestHarness::start(KernelConfig {
+        lease_ttl_ms: 6_000,
+        reaper_interval_ms: 1_000,
+        sweeper_interval_ms: 80,
+        dispatch_poll_ms: 25,
+    })
+    .await;
+
+    let w = Uuid::now_v7();
+    h.register_core(w, CapabilityClass::FastExtract, cheap_pricing())
+        .await;
+
+    // Part A: Per-task timeout triggers retry and completes on attempt 2.
+    let timeout_job = Uuid::now_v7();
+    let timeout_dag = TaskDag {
+        job_id: timeout_job,
+        goal: "Task timeout test".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 10_000,
+            max_wall_time_ms: 30_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![TaskNode {
+            id: "slow_task".to_owned(),
+            capability: CapabilityClass::FastExtract,
+            priority: 100,
+            depends_on: vec![],
+            instruction: "times out once".to_owned(),
+            memory_reads: vec![],
+            memory_writes: vec!["slow.out".to_owned()],
+            mcp_permissions: vec![],
+            timeout_ms: 500,
+            retry_policy: RetryPolicy {
+                max_attempts: 2,
+                backoff_ms: 50,
+                escalate_capability: None,
+            },
+        }],
+    };
+    let submit_a = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&timeout_dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_a.status(), reqwest::StatusCode::ACCEPTED);
+
+    let f1: L1Frame = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=3000", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f1.attempt, 1);
+
+    // Do not submit attempt 1; wait for sweeper to time it out and re-dispatch attempt 2.
+    let f2: L1Frame = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=4000", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f2.task_id, "slow_task");
+    assert_eq!(f2.attempt, 2);
+
+    let mut slow_arts = BTreeMap::new();
+    slow_arts.insert("slow.out".to_owned(), json!("completed-after-timeout"));
+    let ra = h
+        .client
+        .post(format!("{}/v1/tasks/result", h.base_url))
+        .json(&WorkerExecutionResult {
+            job_id: timeout_job,
+            task_id: "slow_task".to_owned(),
+            worker_id: w,
+            attempt: 2,
+            usage: TokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 0,
+                completion_tokens: 10,
+                latency_ms: 10,
+            },
+            outcome: WorkerOutcome::FinalOutput {
+                artifacts: slow_arts,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ra.status(), reqwest::StatusCode::OK);
+
+    // Part B: Job deadline aborts all non-terminal tasks and updates Postgres.
+    let deadline_job = Uuid::now_v7();
+    let deadline_dag = TaskDag {
+        job_id: deadline_job,
+        goal: "Job deadline test".to_owned(),
+        initial_context: BTreeMap::new(),
+        global_budget: GlobalBudget {
+            max_tokens: 10_000,
+            max_wall_time_ms: 1_000,
+            max_cost_usd: 1.0,
+        },
+        nodes: vec![
+            TaskNode {
+                id: "node_1".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec![],
+                instruction: "stalls past job deadline".to_owned(),
+                memory_reads: vec![],
+                memory_writes: vec!["n1.out".to_owned()],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+            TaskNode {
+                id: "node_2".to_owned(),
+                capability: CapabilityClass::FastExtract,
+                priority: 100,
+                depends_on: vec!["node_1".to_owned()],
+                instruction: "never runs".to_owned(),
+                memory_reads: vec![MemorySliceRef {
+                    key: "n1.out".to_owned(),
+                    max_tokens: 64,
+                    required: true,
+                }],
+                memory_writes: vec![],
+                mcp_permissions: vec![],
+                timeout_ms: 10_000,
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    let submit_b = h
+        .client
+        .post(format!("{}/v1/jobs", h.base_url))
+        .json(&deadline_dag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_b.status(), reqwest::StatusCode::ACCEPTED);
+
+    let _stalled: L1Frame = h
+        .client
+        .get(format!("{}/v1/cores/{w}/next?timeout_ms=3000", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut d_status = json!({});
+    for _ in 0..40 {
+        d_status = h
+            .client
+            .get(format!("{}/v1/jobs/{deadline_job}", h.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_status["status"] == "FAILED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(d_status["status"], "FAILED");
+    assert_eq!(d_status["abort_reason"], "DEADLINE_EXCEEDED");
+    for node in d_status["nodes"].as_array().unwrap() {
+        assert_eq!(node["state"], "CANCELLED");
+    }
+
+    let (pg_status,): (String,) =
+        sqlx::query_as("SELECT status FROM silicore_jobs WHERE job_id = $1")
+            .bind(deadline_job)
             .fetch_one(&h.state.pg)
             .await
             .unwrap();

@@ -102,6 +102,7 @@ flowchart TD
 | [RFC-002](docs/rfc-002-core-worker-protocol.md) | Core Worker Protocol, L1 Assembly & Output Contracts | [worker-result.schema.json](schemas/worker-result.schema.json) |
 | [RFC-003](docs/rfc-003-mcp-bus-and-security.md) | MCP System Bus, Security Boundaries & `SUSPENDED_IO` Protocol | [mcp-bus-config.schema.json](schemas/mcp-bus-config.schema.json) |
 | [RFC-004](docs/rfc-004-telemetry-and-benchmarks.md) | Kernel Telemetry Stream, Observability & Benchmark Suite | [telemetry-event.schema.json](schemas/telemetry-event.schema.json) |
+| [v0.2 Criteria](docs/release-criteria-v0.2.md) | Release Acceptance Criteria & Verification Matrix (`AC-1.1`–`AC-7.4`) | — |
 
 ---
 
@@ -133,7 +134,7 @@ cargo run --bin silicore-kernel
 
 ## Contributing
 
-This project is in active early design (`v0.1`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
+This project is in active development (`v0.2`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
 
 ## License
 

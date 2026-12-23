@@ -8,7 +8,9 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 PIDS=()
 cleanup() {
-    for pid in "${PIDS[@]:-}"; do
+    # Stop in reverse order (mock workers first, kernel last) so workers deregister cleanly.
+    for (( idx=${#PIDS[@]}-1; idx>=0; idx-- )); do
+        pid="${PIDS[idx]}"
         if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
             kill -TERM "${pid}" 2>/dev/null || true
             wait "${pid}" 2>/dev/null || true
