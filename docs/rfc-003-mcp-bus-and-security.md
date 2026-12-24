@@ -1,6 +1,6 @@
 # RFC-003: MCP System Bus, Security Boundaries & `SUSPENDED_IO` Protocol
 
-* **Status:** Draft
+* **Status:** Implemented
 * **Version:** `0.1.0`
 * **Target Milestone:** `v0.1 — RFC & Architecture Spec`
 * **Depends On:** `RFC-001 (Core Runtime Architecture)`, `RFC-002 (Core Worker Protocol)`

@@ -105,6 +105,7 @@ flowchart TD
 | [RFC-003](docs/rfc-003-mcp-bus-and-security.md) | MCP System Bus, Security Boundaries & `SUSPENDED_IO` Protocol | [mcp-bus-config.schema.json](schemas/mcp-bus-config.schema.json) |
 | [RFC-004](docs/rfc-004-telemetry-and-benchmarks.md) | Kernel Telemetry Stream, Observability & Benchmark Suite | [telemetry-event.schema.json](schemas/telemetry-event.schema.json) |
 | [v0.2 Criteria](docs/release-criteria-v0.2.md) | Release Acceptance Criteria & Verification Matrix (`AC-1.1`–`AC-7.4`) | — |
+| [v0.3 Criteria](docs/v0.3.0-acceptance-criteria.md) | MCP Bus, `SUSPENDED_IO` & Live Worker Acceptance Criteria (`AC-1`–`AC-8`) | — |
 
 ---
 
@@ -119,8 +120,35 @@ docker compose up -d
 # 2. Run the deterministic scheduler daemon (reads REDIS_URL / DATABASE_URL / SILICORE_BIND_ADDR)
 cargo run --bin silicore-kernel
 
-# 3. Or run the full end-to-end smoke test (starts backing stores, kernel, and heterogeneous mock workers)
+# 3. Or run the end-to-end smoke tests
 ./scripts/smoke-test-v0.2.sh
+./scripts/smoke-test-v0.3.sh
+```
+
+### Running Live Models + MCP (`v0.3`)
+
+Attach any MCP peripheral manifest via `SILICORE_MCP_CONFIG`, start one or more OpenAI-compatible worker cores (`OpenAI`, `OpenRouter`, `vLLM`, or local `Ollama`), and compile goals into validated DAGs with `silicore-plan`:
+
+```bash
+# 1. Start the kernel with an MCP peripheral manifest
+SILICORE_MCP_CONFIG=config/silicore.mcp.example.json cargo run --bin silicore-kernel
+
+# 2. Attach worker cores (OpenAI example; omit OPENAI_API_KEY for local Ollama/vLLM)
+OPENAI_BASE_URL=https://api.openai.com/v1 OPENAI_API_KEY=sk-... \
+  cargo run --bin silicore-llm-worker -- \
+    --capability fast_extract --model-id gpt-4.1-mini --threads 4 \
+    --input-usd-per-1m 0.40 --cached-input-usd-per-1m 0.10 --output-usd-per-1m 1.60
+
+# Local Ollama example (no API key needed)
+OPENAI_BASE_URL=http://127.0.0.1:11434/v1 \
+  cargo run --bin silicore-llm-worker -- \
+    --capability reasoning --model-id qwen2.5:14b --threads 1 --strict-json-schema
+
+# 3. Compile a goal once into a validated DAG, submit, and wait for completion
+cargo run --bin silicore-plan -- \
+  --model-id gpt-4.1-mini \
+  --goal "Inspect the mock MCP echo tool and summarize its response" \
+  --wait
 ```
 
 ---
@@ -129,14 +157,14 @@ cargo run --bin silicore-kernel
 
 - [x] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
 - [x] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
-- [ ] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, and async MCP peripheral execution with thread suspension.
+- [x] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, async MCP peripheral execution (`stdio` + `SSE`) with `SUSPENDED_IO` thread suspension, live OpenAI-compatible workers, and one-shot DAG planner CLI.
 - [ ] **v0.4 — Benchmarks & Live Demo:** Side-by-side latency, token-cost, and concurrency benchmarks against standard Manager-LLM loops, plus a live "Task Manager" observability UI.
 
 ---
 
 ## Contributing
 
-This project is in active development (`v0.2`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
+This project is in active development (`v0.3`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
 
 ## License
 

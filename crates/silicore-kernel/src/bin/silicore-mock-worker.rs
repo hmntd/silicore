@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Map, json};
 use silicore_dag::CapabilityClass;
 use silicore_kernel::state::now_ms;
 use silicore_kernel::worker::{
-    CoreHealth, CoreHeartbeat, CorePricing, CoreRegistration, ExecutionErrorCode,
+    CoreHealth, CoreHeartbeat, CorePricing, CoreRegistration, ExecutionErrorCode, McpToolCall,
     SupportedFeatures, TokenUsage, WorkerExecutionResult, WorkerOutcome,
 };
 use silicore_mem::L1Frame;
@@ -24,6 +24,8 @@ struct WorkerArgs {
     threads: u16,
     latency_ms: u64,
     fail_first_n: u32,
+    exercise_mcp: bool,
+    mcp_delay_ms: u64,
 }
 
 fn parse_args() -> Result<WorkerArgs, String> {
@@ -44,9 +46,15 @@ fn parse_args() -> Result<WorkerArgs, String> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let mut exercise_mcp = false;
+    let mut mcp_delay_ms: u64 = 1200;
 
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
+        if flag == "--exercise-mcp" {
+            exercise_mcp = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for flag {flag}"))?;
@@ -69,6 +77,11 @@ fn parse_args() -> Result<WorkerArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --fail-first-n: {value}"))?
             }
+            "--mcp-delay-ms" => {
+                mcp_delay_ms = value
+                    .parse()
+                    .map_err(|_| format!("invalid --mcp-delay-ms: {value}"))?
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -81,6 +94,8 @@ fn parse_args() -> Result<WorkerArgs, String> {
         threads,
         latency_ms,
         fail_first_n,
+        exercise_mcp,
+        mcp_delay_ms,
     })
 }
 
@@ -263,6 +278,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let task_fail = fail_remaining.clone();
         let task_model = args.model_id.clone();
         let latency_ms = args.latency_ms;
+        let exercise_mcp = args.exercise_mcp;
+        let mcp_delay_ms = args.mcp_delay_ms;
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(latency_ms)).await;
@@ -279,7 +296,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     message: "simulated mock schema violation".to_owned(),
                     retryable: true,
                 }
+            } else if exercise_mcp
+                && !frame.allowed_tools.is_empty()
+                && frame.continuation.is_empty()
+            {
+                let tool = &frame.allowed_tools[0];
+                let mut call_args = Map::new();
+                if tool.name == "echo" {
+                    call_args.insert(
+                        "text".to_owned(),
+                        json!(format!("hello from {}", frame.task_id)),
+                    );
+                    call_args.insert("delay_ms".to_owned(), json!(mcp_delay_ms));
+                }
+                let mut assistant_message = Map::new();
+                assistant_message.insert("role".to_owned(), json!("assistant"));
+                assistant_message.insert(
+                    "content".to_owned(),
+                    json!(format!("calling {}:{}", tool.server, tool.name)),
+                );
+                WorkerOutcome::McpToolCall {
+                    assistant_message,
+                    tool_calls: vec![McpToolCall {
+                        call_id: format!("mock_{}", frame.task_id),
+                        server: tool.server.clone(),
+                        tool: tool.name.clone(),
+                        arguments: call_args,
+                    }],
+                }
             } else {
+                let continuation_summary: Vec<_> = frame
+                    .continuation
+                    .iter()
+                    .flat_map(|turn| &turn.tool_results)
+                    .map(|res| {
+                        json!({
+                            "call_id": res.call_id,
+                            "status": res.status,
+                            "truncated": res.truncated,
+                            "spill_key": res.spill_key,
+                            "content": res.content,
+                        })
+                    })
+                    .collect();
                 let mut artifacts = BTreeMap::new();
                 for key in frame.expected_write_versions.keys() {
                     artifacts.insert(
@@ -290,6 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "model_id": task_model,
                             "attempt": frame.attempt,
                             "read_slices": frame.read_versions,
+                            "tool_results": continuation_summary,
                         }),
                     );
                 }

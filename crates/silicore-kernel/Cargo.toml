@@ -12,9 +12,18 @@ path = "src/main.rs"
 name = "silicore-mock-worker"
 path = "src/bin/silicore-mock-worker.rs"
 
+[[bin]]
+name = "silicore-llm-worker"
+path = "src/bin/silicore-llm-worker.rs"
+
+[[bin]]
+name = "silicore-plan"
+path = "src/bin/silicore-plan.rs"
+
 [dependencies]
 axum.workspace = true
 dashmap.workspace = true
+jsonschema.workspace = true
 redis.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -34,7 +43,6 @@ uuid.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
-jsonschema.workspace = true
 tower.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

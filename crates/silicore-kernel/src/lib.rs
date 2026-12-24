@@ -1,5 +1,7 @@
 pub mod io_barrier;
+pub mod llm_adapter;
 pub mod mcp;
+pub mod planner;
 pub mod scheduler;
 pub mod state;
 pub mod telemetry;

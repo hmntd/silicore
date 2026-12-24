@@ -19,19 +19,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Starting Redis & PostgreSQL via Docker Compose..."
-docker compose up -d
+if [[ "${SILICORE_SKIP_DOCKER_COMPOSE:-0}" != "1" ]]; then
+    echo "==> Starting Redis & PostgreSQL via Docker Compose..."
+    docker compose up -d
 
-echo "==> Waiting for Redis & PostgreSQL healthchecks..."
-for _ in $(seq 1 30); do
-    redis_ok="$(docker compose exec -T redis redis-cli ping 2>/dev/null || true)"
-    pg_ok="$(docker compose exec -T postgres pg_isready -U silicore -d silicore 2>/dev/null || true)"
-    if [[ "${redis_ok}" == "PONG" && "${pg_ok}" == *"accepting connections"* ]]; then
-        echo "    Backing stores healthy."
-        break
-    fi
-    sleep 1
-done
+    echo "==> Waiting for Redis & PostgreSQL healthchecks..."
+    for _ in $(seq 1 30); do
+        redis_ok="$(docker compose exec -T redis redis-cli ping 2>/dev/null || true)"
+        pg_ok="$(docker compose exec -T postgres pg_isready -U silicore -d silicore 2>/dev/null || true)"
+        if [[ "${redis_ok}" == "PONG" && "${pg_ok}" == *"accepting connections"* ]]; then
+            echo "    Backing stores healthy."
+            break
+        fi
+        sleep 1
+    done
+fi
 
 echo "==> Building binaries..."
 cargo build --bins

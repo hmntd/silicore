@@ -70,3 +70,13 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Run v0.2 smoke test
+        env:
+          SILICORE_SKIP_DOCKER_COMPOSE: "1"
+        run: ./scripts/smoke-test-v0.2.sh
+
+      - name: Run v0.3 smoke test
+        env:
+          SILICORE_SKIP_DOCKER_COMPOSE: "1"
+        run: ./scripts/smoke-test-v0.3.sh
