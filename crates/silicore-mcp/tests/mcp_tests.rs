@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use silicore_mcp::{
-    BusDefaults, CircuitBreakerConfig, JsonRpcFrameError, JsonRpcNotification, JsonRpcRequest,
-    McpBusConfig, McpConfigError, McpServerConfig, McpToolDefinition, McpTransport,
-    PeripheralLimits, PeripheralState, SecretError, SecretValue, TOKEN_BUCKET_LUA, ToolPolicy,
-    decode_response, encode_frame, is_tool_permitted, resolve_secret_ref, validate_bus_config,
+    BusDefaults, CircuitBreakerConfig, CircuitError, CircuitPhase, JsonRpcFrameError,
+    JsonRpcNotification, JsonRpcRequest, McpBusConfig, McpConfigError, McpServerConfig,
+    McpToolDefinition, McpTransport, PeripheralLimits, PeripheralState, SecretError, SecretValue,
+    SlidingWindowCircuitBreaker, SseEvent, SseFrameParser, TOKEN_BUCKET_LUA, ToolPolicy,
+    decode_response, encode_frame, is_tool_permitted, resolve_endpoint_url, resolve_secret_ref,
+    validate_bus_config, validate_tool_arguments,
 };
 
 fn env_lock() -> &'static Mutex<()> {
@@ -327,4 +330,159 @@ fn jsonrpc_framing_encodes_decodes_and_maps_input_schema() {
         JsonRpcFrameError::EmbeddedNewline,
         JsonRpcFrameError::EmbeddedNewline
     ));
+}
+
+#[test]
+fn sse_frame_parser_handles_split_utf8_crlf_multiline_comments_and_endpoint_urls() {
+    let mut parser = SseFrameParser::new();
+
+    // Multi-byte UTF-8 character '€' = [0xE2, 0x82, 0xAC] split across chunks.
+    let raw = ": keepalive ping\r\nevent: endpoint\r\ndata: /messages?session_id=abc\r\n\r\nevent: message\ndata: line1 €\ndata: line2\n\n";
+    let bytes = raw.as_bytes();
+    let euro_pos = bytes.windows(3).position(|w| w == "€".as_bytes()).unwrap();
+
+    let mut events = Vec::new();
+    events.extend(parser.push_bytes(&bytes[..euro_pos + 1]));
+    events.extend(parser.push_bytes(&bytes[euro_pos + 1..euro_pos + 2]));
+    events.extend(parser.push_bytes(&bytes[euro_pos + 2..]));
+
+    assert_eq!(
+        events,
+        vec![
+            SseEvent::Comment("keepalive ping".to_owned()),
+            SseEvent::Message {
+                event: "endpoint".to_owned(),
+                data: "/messages?session_id=abc".to_owned(),
+            },
+            SseEvent::Message {
+                event: "message".to_owned(),
+                data: "line1 €\nline2".to_owned(),
+            },
+        ]
+    );
+
+    let rel =
+        resolve_endpoint_url("https://mcp.example.com/v1/sse", "/messages?session_id=abc").unwrap();
+    assert_eq!(
+        rel.as_str(),
+        "https://mcp.example.com/messages?session_id=abc"
+    );
+
+    let abs = resolve_endpoint_url(
+        "http://127.0.0.1:8080/sse",
+        "http://127.0.0.1:9090/custom/messages?id=1",
+    )
+    .unwrap();
+    assert_eq!(abs.as_str(), "http://127.0.0.1:9090/custom/messages?id=1");
+}
+
+#[tokio::test]
+async fn circuit_breaker_window_cooldown_half_open_and_drop_safety() {
+    let cb = SlidingWindowCircuitBreaker::new(CircuitBreakerConfig {
+        failure_threshold: 2,
+        window_ms: 80,
+        cooldown_ms: 60,
+    });
+
+    // Failures outside window_ms expire and do not trip CircuitOpen.
+    let now = Instant::now();
+    cb.record_transport_failure(now - Duration::from_millis(130));
+    assert_eq!(cb.phase(), CircuitPhase::Degraded);
+    cb.record_transport_failure(now - Duration::from_millis(10));
+    assert_eq!(cb.phase(), CircuitPhase::Degraded);
+
+    // 2nd failure inside window_ms trips Open at `now`.
+    cb.record_transport_failure(now);
+    assert!(matches!(cb.phase(), CircuitPhase::Open { .. }));
+
+    // Immediate caller rejected with CircuitOpen without waiting.
+    let err = cb.acquire_permit(Duration::from_secs(1)).await.err();
+    assert_eq!(err, Some(CircuitError::CircuitOpen));
+
+    // Wait past cooldown_ms -> HalfOpen single probe; concurrent caller defers via Notify.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let probe = cb
+        .acquire_permit(Duration::from_millis(50))
+        .await
+        .expect("probe permit");
+    assert!(probe.is_probe());
+    assert!(matches!(
+        cb.phase(),
+        CircuitPhase::HalfOpen {
+            probe_in_flight: true
+        }
+    ));
+
+    let cb_waiter = cb.clone();
+    let waiter =
+        tokio::spawn(async move { cb_waiter.acquire_permit(Duration::from_secs(1)).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Dropping probe permit without resolving re-opens circuit and wakes waiter with CircuitOpen.
+    drop(probe);
+    let waiter_res = waiter.await.unwrap();
+    assert_eq!(waiter_res.err(), Some(CircuitError::CircuitOpen));
+    assert!(matches!(cb.phase(), CircuitPhase::Open { .. }));
+
+    // Wait cooldown again, probe fails -> re-opens.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let probe2 = cb
+        .acquire_permit(Duration::from_millis(50))
+        .await
+        .expect("second probe");
+    probe2.record_transport_failure(Instant::now());
+    assert!(matches!(cb.phase(), CircuitPhase::Open { .. }));
+
+    // Wait cooldown again, probe succeeds -> recovers Closed and wakes waiter cleanly.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let probe3 = cb
+        .acquire_permit(Duration::from_millis(50))
+        .await
+        .expect("third probe");
+    let cb_waiter2 = cb.clone();
+    let waiter2 =
+        tokio::spawn(async move { cb_waiter2.acquire_permit(Duration::from_secs(1)).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    probe3.record_success();
+
+    let follow_up = waiter2
+        .await
+        .unwrap()
+        .expect("waiter succeeds after recovery");
+    assert!(!follow_up.is_probe());
+    assert_eq!(cb.phase(), CircuitPhase::Closed);
+    follow_up.record_success();
+}
+
+#[test]
+fn tool_argument_schema_validator_reports_exact_json_pointers() {
+    let schema = json!({
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+            "text": { "type": "string" }
+        },
+        "additionalProperties": false
+    });
+
+    assert!(validate_tool_arguments(&schema, &json!({ "text": "hello" })).is_ok());
+
+    let wrong_type = validate_tool_arguments(&schema, &json!({ "text": 12345 })).unwrap_err();
+    assert!(
+        wrong_type.iter().any(|e| e.starts_with("/text:")),
+        "expected /text pointer, got {wrong_type:?}"
+    );
+
+    let missing = validate_tool_arguments(&schema, &json!({})).unwrap_err();
+    assert!(
+        missing.iter().any(|e| e.starts_with("/:")),
+        "expected root pointer for missing required field, got {missing:?}"
+    );
+
+    let extra =
+        validate_tool_arguments(&schema, &json!({ "text": "ok", "unexpected": true })).unwrap_err();
+    assert!(
+        extra.iter().any(|e| e.contains("unexpected")),
+        "expected unknown field error, got {extra:?}"
+    );
 }

@@ -1,10 +1,9 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -14,6 +13,10 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::client::{
+    McpCallOutput, McpTransportClient, McpTransportError, extract_mcp_call_output,
+};
+pub use crate::client::{PeripheralEvent, PeripheralEventHook, PeripheralSnapshot};
 use crate::config::{McpServerConfig, McpTransport, PeripheralState};
 use crate::jsonrpc::{
     JsonRpcFrameError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpToolDefinition,
@@ -33,28 +36,6 @@ fn now_ms() -> u64 {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeripheralSnapshot {
-    pub server_id: String,
-    pub transport_type: &'static str,
-    pub state: PeripheralState,
-    pub failure_count: u64,
-    pub last_probe_ms: u64,
-    pub cached_tool_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub enum PeripheralEvent {
-    StateChanged(PeripheralSnapshot),
-    ToolsDiscovered {
-        snapshot: PeripheralSnapshot,
-        tools: Vec<McpToolDefinition>,
-    },
-}
-
-pub type PeripheralEventHook =
-    Arc<dyn Fn(PeripheralEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum StdioError {
@@ -390,6 +371,66 @@ impl StdioPeripheralSupervisor {
             let _ = handle.await;
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl McpTransportClient for StdioPeripheralSupervisor {
+    fn server_id(&self) -> &str {
+        self.server_id()
+    }
+
+    fn transport_type(&self) -> &'static str {
+        "stdio"
+    }
+
+    fn state(&self) -> PeripheralState {
+        self.state()
+    }
+
+    fn failure_count(&self) -> u64 {
+        self.failure_count()
+    }
+
+    fn last_probe_ms(&self) -> Option<u64> {
+        match self.last_probe_ms() {
+            0 => None,
+            ts => Some(ts),
+        }
+    }
+
+    fn cached_tools(&self) -> Vec<McpToolDefinition> {
+        self.cached_tools()
+    }
+
+    async fn call_tool(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<McpCallOutput, McpTransportError> {
+        let start = Instant::now();
+        match self.call_tool(tool, arguments, timeout).await {
+            Ok(result) => {
+                let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok(extract_mcp_call_output(result, latency_ms))
+            }
+            Err(StdioError::TransportBroken(code)) => {
+                Err(McpTransportError::TransportBroken(code.to_owned()))
+            }
+            Err(StdioError::Timeout { .. }) => Err(McpTransportError::Timeout),
+            Err(StdioError::RpcError { code, message, .. }) => Err(
+                McpTransportError::ProtocolError(format!("JSON-RPC error ({code}): {message}")),
+            ),
+            Err(StdioError::HandshakeFailed(msg)) => Err(McpTransportError::HandshakeFailed(msg)),
+            Err(other) => Err(McpTransportError::TransportBroken(other.to_string())),
+        }
+    }
+
+    async fn shutdown(&self) -> Result<(), McpTransportError> {
+        self.shutdown()
+            .await
+            .map_err(|e| McpTransportError::TransportBroken(e.to_string()))
     }
 }
 

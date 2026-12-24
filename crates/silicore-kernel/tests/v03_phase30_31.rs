@@ -330,8 +330,17 @@ async fn boot_handshake_and_redis_cache() {
         .iter()
         .find(|s| s.server_id == "remote_sse_stub")
         .expect("SSE stub should be registered");
-    assert_eq!(sse.status, PeripheralState::Disconnected);
     assert_eq!(sse.transport_type, "sse");
+    assert!(
+        matches!(
+            sse.status,
+            PeripheralState::Disconnected
+                | PeripheralState::Initializing
+                | PeripheralState::Backoff
+        ),
+        "unreachable SSE stub should not be READY, got {:?}",
+        sse.status
+    );
 
     let mut redis = h.state.redis.clone();
     let state_hash: BTreeMap<String, String> =

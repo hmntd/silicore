@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use redis::aio::ConnectionManager;
+use silicore_mcp::McpBus;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 
@@ -33,6 +34,7 @@ pub struct AppState {
     pub redis: ConnectionManager,
     pub pg: PgPool,
     pub mcp: McpRegistry,
+    pub mcp_bus: McpBus,
     pub dispatch_notify: Arc<Notify>,
     pub inbox_notify: Arc<Notify>,
     pub config: KernelConfig,
@@ -50,10 +52,12 @@ impl AppState {
         config: KernelConfig,
         mcp: McpRegistry,
     ) -> Self {
+        let mcp_bus = mcp.bus();
         Self {
             redis,
             pg,
             mcp,
+            mcp_bus,
             dispatch_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
             config,

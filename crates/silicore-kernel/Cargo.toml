@@ -29,6 +29,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 jsonschema.workspace = true
 tower.workspace = true

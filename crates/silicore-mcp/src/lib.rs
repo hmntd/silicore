@@ -1,11 +1,19 @@
+pub mod bus;
+pub mod circuit;
+pub mod client;
 pub mod config;
 pub mod jsonrpc;
 pub mod permissions;
 pub mod secrets;
+pub mod sse;
 pub mod stdio;
 
+pub use bus::*;
+pub use circuit::*;
+pub use client::*;
 pub use config::*;
 pub use jsonrpc::*;
 pub use permissions::*;
 pub use secrets::*;
+pub use sse::*;
 pub use stdio::*;
