@@ -6,14 +6,16 @@ use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 use silicore_dag::{CapabilityClass, TaskNode, TaskState};
 use silicore_mem::{
-    ACTIVE_JOBS_KEY, RETRY_QUEUE_KEY, assemble_l1_frame, core_affinity, core_inbox, core_lease,
-    core_meta, core_pool, core_running, job_children, job_meta, job_nodes, run_queue, task_state,
+    ACTIVE_JOBS_KEY, IO_DEADLINES_KEY, RETRY_QUEUE_KEY, assemble_l1_frame, core_affinity,
+    core_inbox, core_lease, core_meta, core_pool, core_running, job_children, job_meta, job_nodes,
+    run_queue, task_state,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::io_barrier::{claim_suspended_io, cleanup_task_io_state};
 use crate::state::{AppState, now_ms};
 use crate::worker::ExecutionErrorCode;
 
@@ -151,7 +153,8 @@ pub async fn load_task_node(
         .transpose()
 }
 
-/// Spawns the dispatch loop, dead-core lease reaper, and retry/timeout sweeper.
+/// Spawns the dispatch loop, dead-core lease reaper, retry/timeout sweeper, and `SUSPENDED_IO`
+/// timeout sweeper (`1000 ms` default interval per `RFC-003 §5.4`).
 pub fn spawn_background_tasks(
     state: AppState,
     shutdown: watch::Receiver<bool>,
@@ -159,8 +162,28 @@ pub fn spawn_background_tasks(
     vec![
         tokio::spawn(run_dispatch_loop(state.clone(), shutdown.clone())),
         tokio::spawn(run_reaper_loop(state.clone(), shutdown.clone())),
-        tokio::spawn(run_sweeper_loop(state, shutdown)),
+        tokio::spawn(run_sweeper_loop(state.clone(), shutdown.clone())),
+        tokio::spawn(run_io_timeout_sweeper_loop(state, shutdown)),
     ]
+}
+
+async fn run_io_timeout_sweeper_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
+    let interval = Duration::from_millis(state.config.io_sweeper_interval_ms);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(interval) => {
+                if let Err(err) = sweep_suspended_io_timeouts_once(&state).await {
+                    warn!(error = %err, "sweep_suspended_io_timeouts_once failed");
+                }
+            }
+        }
+    }
+    debug!("SUSPENDED_IO timeout sweeper loop exited");
 }
 
 async fn run_dispatch_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
@@ -356,7 +379,14 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 .get("attempt")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let attempt = prev_attempt + 1;
+            let resuming = tmeta.get("resuming").map(String::as_str) == Some("1");
+            // Never burn a retry attempt when resuming from SUSPENDED_IO.
+            let attempt = if resuming {
+                prev_attempt.max(1)
+            } else {
+                cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
+                prev_attempt + 1
+            };
 
             let mcp_cfg = state.mcp.config_snapshot().await;
             let frame = match assemble_l1_frame(
@@ -374,6 +404,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 Ok(frame) => frame,
                 Err(err) => {
                     warn!(%job_id, %task_id, error = %err, "L1 assembly failed; failing task");
+                    cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
                     handle_task_failure(
                         state,
                         job_id,
@@ -402,6 +433,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                     &[
                         ("state", TaskState::Running.as_str().to_owned()),
                         ("attempt", attempt.to_string()),
+                        ("resuming", "0".to_owned()),
                         ("worker_id", worker_id.to_string()),
                         ("started_at_ms", started_at_ms.to_string()),
                         ("read_versions_json", read_versions_json),
@@ -633,6 +665,70 @@ pub async fn sweep_retries_and_timeouts_once(state: &AppState) -> Result<(), Str
     Ok(())
 }
 
+/// Sweeps `silicore:io_deadlines` for expired `SUSPENDED_IO` tasks (`RFC-003 §5.4`).
+pub async fn sweep_suspended_io_timeouts_once(state: &AppState) -> Result<usize, String> {
+    let mut redis = state.redis.clone();
+    let now = now_ms();
+    let expired: Vec<String> = redis
+        .zrangebyscore(IO_DEADLINES_KEY, "-inf", now as f64)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut reclaimed = 0usize;
+    for member in expired {
+        let removed: i64 = redis
+            .zrem(IO_DEADLINES_KEY, &member)
+            .await
+            .map_err(|e| e.to_string())?;
+        if removed == 0 {
+            continue;
+        }
+        let Some((job_id, task_id)) = parse_task_member(&member) else {
+            continue;
+        };
+
+        state.io_barrier.cancel_and_remove(job_id, &task_id);
+        let claimed = claim_suspended_io(
+            &mut redis,
+            job_id,
+            &task_id,
+            None,
+            None,
+            TaskState::RetryWait,
+            false,
+            false,
+        )
+        .await?;
+        if !claimed {
+            continue;
+        }
+
+        let attempt: u32 = redis
+            .hget::<_, _, Option<String>>(task_state(job_id, &task_id), "attempt")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
+        warn!(%job_id, %task_id, %attempt, "SUSPENDED_IO deadline exceeded; reclaiming task");
+        handle_task_failure(
+            state,
+            job_id,
+            &task_id,
+            attempt,
+            true,
+            Some(ExecutionErrorCode::UpstreamTimeout),
+            "ERR_MCP_IO_TIMEOUT",
+        )
+        .await?;
+        reclaimed += 1;
+    }
+
+    Ok(reclaimed)
+}
+
 /// Handles a failed, timed-out, orphaned, or CAS-conflicted task attempt.
 pub async fn handle_task_failure(
     state: &AppState,
@@ -657,9 +753,16 @@ pub async fn handle_task_failure(
             .and_then(|s| CapabilityClass::from_str(&s).ok())
             .unwrap_or(node.capability);
 
-        let next_cap =
+        let escalate =
             should_escalate_capability(attempt, error_code, node.retry_policy.escalate_capability)
-                .unwrap_or(current_cap);
+                .or_else(|| {
+                    if attempt >= 2 && reason.contains("ERR_MAX_IO_ROUNDS_EXCEEDED") {
+                        node.retry_policy.escalate_capability
+                    } else {
+                        None
+                    }
+                });
+        let next_cap = escalate.unwrap_or(current_cap);
 
         let ready_at_ms =
             now_ms().saturating_add(compute_backoff_ms(node.retry_policy.backoff_ms, attempt));
@@ -673,6 +776,7 @@ pub async fn handle_task_failure(
                     ("state", TaskState::RetryWait.as_str().to_owned()),
                     ("capability", next_cap.as_str().to_owned()),
                     ("last_error", reason.to_owned()),
+                    ("resuming", "0".to_owned()),
                 ],
             )
             .hdel(&tkey, "worker_id")
@@ -686,7 +790,8 @@ pub async fn handle_task_failure(
         return Ok(TaskState::RetryWait);
     }
 
-    // Terminal failure: mark FAILED and cascade CANCELLED to all transitive downstream dependents.
+    // Terminal failure: clean up any IO state, mark FAILED, and cascade CANCELLED downstream.
+    cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, task_id).await;
     let _: () = redis::pipe()
         .atomic()
         .hset_multiple(
@@ -694,6 +799,7 @@ pub async fn handle_task_failure(
             &[
                 ("state", TaskState::Failed.as_str().to_owned()),
                 ("last_error", reason.to_owned()),
+                ("resuming", "0".to_owned()),
             ],
         )
         .hdel(&tkey, "worker_id")
@@ -701,13 +807,14 @@ pub async fn handle_task_failure(
         .await
         .map_err(|e| e.to_string())?;
 
-    cascade_cancel_downstream(&mut redis, job_id, task_id).await?;
+    cascade_cancel_downstream(state, &mut redis, job_id, task_id).await?;
     reconcile_job_status(state, job_id).await?;
 
     Ok(TaskState::Failed)
 }
 
 async fn cascade_cancel_downstream(
+    state: &AppState,
     redis: &mut ConnectionManager,
     job_id: Uuid,
     failed_task_id: &str,
@@ -735,6 +842,7 @@ async fn cascade_cancel_downstream(
             ) {
                 continue;
             }
+            cleanup_task_io_state(redis, &state.io_barrier, job_id, &child).await;
             let member = task_member(job_id, &child);
             let cap = cmeta
                 .get("capability")
@@ -747,6 +855,7 @@ async fn cascade_cancel_downstream(
                     &[
                         ("state", TaskState::Cancelled.as_str().to_owned()),
                         ("last_error", "upstream task failed".to_owned()),
+                        ("resuming", "0".to_owned()),
                     ],
                 )
                 .hdel(&ckey, "worker_id")
@@ -788,6 +897,7 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
         ) {
             continue;
         }
+        cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
         let member = task_member(job_id, &task_id);
         let cap = tmeta
             .get("capability")
@@ -800,6 +910,7 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
                 &[
                     ("state", TaskState::Cancelled.as_str().to_owned()),
                     ("last_error", reason.to_owned()),
+                    ("resuming", "0".to_owned()),
                 ],
             )
             .hdel(&tkey, "worker_id")

@@ -59,6 +59,7 @@ impl TestHarness {
         let _: () = redis::cmd("DEL")
             .arg(silicore_mem::RETRY_QUEUE_KEY)
             .arg(silicore_mem::ACTIVE_JOBS_KEY)
+            .arg(silicore_mem::IO_DEADLINES_KEY)
             .query_async(&mut redis)
             .await
             .unwrap();
@@ -270,7 +271,8 @@ async fn e2e_diamond_dag_and_mcp_not_implemented() {
         .unwrap();
     assert_eq!(submit.status(), reqwest::StatusCode::ACCEPTED);
 
-    // 1. Pull root on fast worker; first verify McpToolCall returns 501.
+    // 1. Pull root on fast worker; empty McpToolCall is now rejected as retryable SCHEMA_VIOLATION
+    // (Phase 3.4 replaced the v0.2.0 501 stub with live SUSPENDED_IO execution).
     let root_frame: L1Frame = h
         .client
         .get(format!(
@@ -307,7 +309,25 @@ async fn e2e_diamond_dag_and_mcp_not_implemented() {
         .send()
         .await
         .unwrap();
-    assert_eq!(mcp_res.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(mcp_res.status(), reqwest::StatusCode::OK);
+    let mcp_body: Value = mcp_res.json().await.unwrap();
+    assert_eq!(mcp_body["status"], "RETRY_WAIT");
+
+    // Pull root retry attempt and complete it.
+    let root_frame: L1Frame = h
+        .client
+        .get(format!(
+            "{}/v1/cores/{w_fast}/next?timeout_ms=5000",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root_frame.task_id, "root");
+    assert_eq!(root_frame.attempt, 2);
 
     // Complete root.
     let mut root_art = BTreeMap::new();
@@ -875,6 +895,7 @@ async fn dead_core_reaper_evicts_expired_worker_and_reschedules_task() {
         lease_ttl_ms: 600,
         reaper_interval_ms: 150,
         sweeper_interval_ms: 100,
+        io_sweeper_interval_ms: 1_000,
         dispatch_poll_ms: 50,
     };
     let h = TestHarness::start(config).await;
@@ -1840,6 +1861,7 @@ async fn l1_overflow_and_retry_exhausted_reaper_cascade() {
         lease_ttl_ms: 500,
         reaper_interval_ms: 120,
         sweeper_interval_ms: 100,
+        io_sweeper_interval_ms: 1_000,
         dispatch_poll_ms: 25,
     })
     .await;
@@ -2073,6 +2095,7 @@ async fn sweeper_enforces_task_timeout_and_job_deadline() {
         lease_ttl_ms: 6_000,
         reaper_interval_ms: 1_000,
         sweeper_interval_ms: 80,
+        io_sweeper_interval_ms: 1_000,
         dispatch_poll_ms: 25,
     })
     .await;

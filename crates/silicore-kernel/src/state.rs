@@ -6,6 +6,7 @@ use silicore_mcp::McpBus;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 
+use crate::io_barrier::IoBarrierManager;
 use crate::mcp::McpRegistry;
 
 /// Runtime timing configuration for the kernel scheduler daemon.
@@ -14,6 +15,7 @@ pub struct KernelConfig {
     pub lease_ttl_ms: u64,
     pub reaper_interval_ms: u64,
     pub sweeper_interval_ms: u64,
+    pub io_sweeper_interval_ms: u64,
     pub dispatch_poll_ms: u64,
 }
 
@@ -23,6 +25,7 @@ impl Default for KernelConfig {
             lease_ttl_ms: 6_000,
             reaper_interval_ms: 1_000,
             sweeper_interval_ms: 250,
+            io_sweeper_interval_ms: 1_000,
             dispatch_poll_ms: 50,
         }
     }
@@ -35,6 +38,7 @@ pub struct AppState {
     pub pg: PgPool,
     pub mcp: McpRegistry,
     pub mcp_bus: McpBus,
+    pub io_barrier: IoBarrierManager,
     pub dispatch_notify: Arc<Notify>,
     pub inbox_notify: Arc<Notify>,
     pub config: KernelConfig,
@@ -58,6 +62,7 @@ impl AppState {
             pg,
             mcp,
             mcp_bus,
+            io_barrier: IoBarrierManager::new(),
             dispatch_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
             config,

@@ -8,7 +8,10 @@ use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::keys::{CAS_COMMIT_LUA, job_mem_keys, l3_artifact, mcp_server_tools};
+use crate::continuation::{ContinuationState, ContinuationTurn};
+use crate::keys::{
+    CAS_COMMIT_LUA, continuation_frame, job_mem_keys, l3_artifact, mcp_server_tools,
+};
 use crate::tier::{
     AssemblyError, L1Frame, L1ToolSchema, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier,
     ResolvedSlice, assemble_l1_from_resolved, estimate_tokens,
@@ -170,8 +173,117 @@ pub async fn page_in_artifact(
     Ok(row.map(|(payload,)| payload))
 }
 
+/// Loads the persisted [`ContinuationState`] hash at `silicore:job:{job_id}:cont:{task_id}`.
+pub async fn load_continuation_state(
+    redis: &mut ConnectionManager,
+    job_id: Uuid,
+    task_id: &str,
+) -> Result<Option<ContinuationState>, MemoryStoreError> {
+    let key = continuation_frame(job_id, task_id);
+    let raw: BTreeMap<String, String> = redis.hgetall(&key).await?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    let round = raw.get("round").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let max_io_rounds = raw
+        .get("max_io_rounds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let attempt = raw.get("attempt").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let turns: Vec<ContinuationTurn> = raw
+        .get("turns_json")
+        .map(|s| {
+            serde_json::from_str(s)
+                .map_err(|e| MemoryStoreError::InvalidData(format!("invalid turns_json: {e}")))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let pending_assistant_message: Option<serde_json::Value> = raw
+        .get("pending_assistant_message_json")
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            serde_json::from_str(s).map_err(|e| {
+                MemoryStoreError::InvalidData(format!(
+                    "invalid pending_assistant_message_json: {e}"
+                ))
+            })
+        })
+        .transpose()?;
+    let pending_call_order: Vec<String> = raw
+        .get("pending_call_order_json")
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            serde_json::from_str(s).map_err(|e| {
+                MemoryStoreError::InvalidData(format!("invalid pending_call_order_json: {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let suspended_at_ms = raw
+        .get("suspended_at_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let deadline_ms = raw
+        .get("deadline_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    Ok(Some(ContinuationState {
+        round,
+        max_io_rounds,
+        attempt,
+        turns,
+        pending_assistant_message,
+        pending_call_order,
+        suspended_at_ms,
+        deadline_ms,
+    }))
+}
+
+/// Persists [`ContinuationState`] to `silicore:job:{job_id}:cont:{task_id}` (`RFC-003 §5.1`).
+pub async fn save_continuation_state(
+    redis: &mut ConnectionManager,
+    job_id: Uuid,
+    task_id: &str,
+    state: &ContinuationState,
+) -> Result<(), MemoryStoreError> {
+    let key = continuation_frame(job_id, task_id);
+    let turns_json = serde_json::to_string(&state.turns)
+        .map_err(|e| MemoryStoreError::InvalidData(format!("serialize turns: {e}")))?;
+    let pending_assistant_json = match &state.pending_assistant_message {
+        Some(v) => serde_json::to_string(v).map_err(|e| {
+            MemoryStoreError::InvalidData(format!("serialize pending_assistant_message: {e}"))
+        })?,
+        None => String::new(),
+    };
+    let pending_order_json = serde_json::to_string(&state.pending_call_order)
+        .map_err(|e| MemoryStoreError::InvalidData(format!("serialize pending_call_order: {e}")))?;
+
+    let _: () = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            &key,
+            &[
+                ("round", state.round.to_string()),
+                ("max_io_rounds", state.max_io_rounds.to_string()),
+                ("attempt", state.attempt.to_string()),
+                ("turns_json", turns_json),
+                ("pending_assistant_message_json", pending_assistant_json),
+                ("pending_call_order_json", pending_order_json),
+                ("suspended_at_ms", state.suspended_at_ms.to_string()),
+                ("deadline_ms", state.deadline_ms.to_string()),
+            ],
+        )
+        .query_async(redis)
+        .await?;
+
+    Ok(())
+}
+
 /// Loads required/optional `memory_reads` from L3/RAM, injects allowlisted MCP tool schemas
-/// from Redis, captures `expected_write_versions`, and builds a bounded `L1Frame` (`RFC-002 §4.2`).
+/// and `SUSPENDED_IO` continuation turns from Redis, captures `expected_write_versions`,
+/// and builds a bounded `L1Frame` (`RFC-002 §4.2`).
 #[allow(clippy::too_many_arguments)]
 pub async fn assemble_l1_frame(
     redis: &mut ConnectionManager,
@@ -282,6 +394,22 @@ pub async fn assemble_l1_frame(
         expected_write_versions.insert(out_key.clone(), ver.unwrap_or(0));
     }
 
+    let continuation: Vec<ContinuationTurn> = {
+        let cont_key = continuation_frame(job_id, &task.id);
+        let turns_raw: Option<String> = redis
+            .hget(&cont_key, "turns_json")
+            .await
+            .map_err(|e| AssemblyError::Storage(e.to_string()))?;
+        match turns_raw {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(&raw).map_err(|e| {
+                AssemblyError::Storage(format!(
+                    "invalid continuation turns_json on {cont_key}: {e}"
+                ))
+            })?,
+            _ => Vec::new(),
+        }
+    };
+
     assemble_l1_from_resolved(
         job_id,
         task,
@@ -291,5 +419,6 @@ pub async fn assemble_l1_frame(
         &resolved_reads,
         expected_write_versions,
         allowed_tools,
+        continuation,
     )
 }

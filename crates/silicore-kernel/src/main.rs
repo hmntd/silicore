@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for handle in bg_tasks {
         let _ = handle.await;
     }
+    state.io_barrier.cancel_all();
     state.mcp.shutdown_all().await;
 
     Ok(())

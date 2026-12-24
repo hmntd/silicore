@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use silicore_dag::{CapabilityClass, MemorySliceRef, RetryPolicy, TaskNode};
 use silicore_mem::{
-    ACTIVE_JOBS_KEY, AssemblyError, CAS_COMMIT_LUA, L1ToolSchema, L3_INLINE_MAX_BYTES,
-    L3MemoryRecord, MemoryTier, RETRY_QUEUE_KEY, ResolvedSlice, SYSTEM_HEADER_TOKENS,
-    TELEMETRY_GLOBAL_STREAM, TELEMETRY_SEQ_KEY, assemble_l1_from_resolved, continuation_frame,
-    core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running,
-    estimate_tools_tokens, io_pending, io_results, job_children, job_events, job_mem_keys,
-    job_meta, job_nodes, l3_artifact, mcp_rate_limit, mcp_ratelimit, mcp_server_state,
-    mcp_server_tools, mcp_spill_key, run_queue, task_deps, task_state, truncate_deterministic,
+    ACTIVE_JOBS_KEY, AssemblyError, CAS_COMMIT_LUA, ContinuationTurn, IO_BARRIER_RECORD_LUA,
+    IO_DEADLINES_KEY, L1ToolSchema, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier,
+    RETRY_QUEUE_KEY, ResolvedSlice, SYSTEM_HEADER_TOKENS, TELEMETRY_GLOBAL_STREAM,
+    TELEMETRY_SEQ_KEY, ToolResultEnvelope, ToolResultStatus, assemble_l1_from_resolved,
+    continuation_frame, core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running,
+    estimate_continuation_tokens, estimate_tools_tokens, io_pending, io_results, job_children,
+    job_events, job_mem_keys, job_meta, job_nodes, l3_artifact, mcp_rate_limit, mcp_ratelimit,
+    mcp_server_state, mcp_server_tools, mcp_spill_key, normalize_spill_key, run_queue, task_deps,
+    task_state, truncate_deterministic, utf8_safe_prefix,
 };
 use uuid::Uuid;
 
@@ -139,6 +141,7 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
         &BTreeMap::new(),
         BTreeMap::new(),
         vec![],
+        vec![],
     )
     .unwrap_err();
     assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
@@ -152,6 +155,7 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
         512,
         &BTreeMap::new(),
         BTreeMap::new(),
+        vec![],
         vec![],
     )
     .unwrap_err();
@@ -184,6 +188,7 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
         512,
         &resolved,
         expected_writes,
+        vec![],
         vec![],
     )
     .unwrap();
@@ -317,6 +322,7 @@ fn l1_assembly_accounts_for_b_tools_and_sorts_allowed_tools() {
         &BTreeMap::new(),
         BTreeMap::new(),
         tools.clone(),
+        vec![],
     )
     .unwrap_err();
     assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
@@ -346,6 +352,7 @@ fn l1_assembly_accounts_for_b_tools_and_sorts_allowed_tools() {
         &resolved,
         BTreeMap::new(),
         tools,
+        vec![],
     )
     .expect("fits with 6 tokens left for slice");
 
@@ -359,6 +366,159 @@ fn l1_assembly_accounts_for_b_tools_and_sorts_allowed_tools() {
         order,
         vec![("alpha", "apple"), ("alpha", "zebra"), ("beta", "ping")]
     );
+    assert!(
+        frame.slices[0]
+            .content
+            .contains("[SILICORE_MMU_TRUNCATED: omitted 14 tokens of key=\"doc.in\" v1]")
+    );
+}
+
+#[test]
+fn continuation_serde_spill_key_utf8_prefix_and_barrier_lua() {
+    let turn = ContinuationTurn {
+        round: 1,
+        assistant_message: json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{ "call_id": "call_01A", "server": "fs", "tool": "read_file", "arguments": { "path": "Cargo.toml" } }]
+        }),
+        tool_results: vec![
+            ToolResultEnvelope {
+                call_id: "call_01A".to_owned(),
+                status: ToolResultStatus::Ok,
+                error_code: None,
+                latency_ms: 14,
+                truncated: false,
+                spill_key: None,
+                content: json!("[package]"),
+            },
+            ToolResultEnvelope {
+                call_id: "call_01B".to_owned(),
+                status: ToolResultStatus::Error,
+                error_code: Some("ERR_MCP_TOOL_ERROR".to_owned()),
+                latency_ms: 6,
+                truncated: false,
+                spill_key: None,
+                content: json!("ENOENT"),
+            },
+        ],
+    };
+
+    let serialized = serde_json::to_value(&turn).unwrap();
+    assert_eq!(serialized["tool_results"][0]["status"], "OK");
+    assert!(serialized["tool_results"][0].get("error_code").is_none());
+    assert_eq!(serialized["tool_results"][1]["status"], "ERROR");
+    assert_eq!(
+        serialized["tool_results"][1]["error_code"],
+        "ERR_MCP_TOOL_ERROR"
+    );
+
+    let roundtrip: ContinuationTurn = serde_json::from_value(serialized).unwrap();
+    assert_eq!(roundtrip, turn);
+
+    let normalized = normalize_spill_key("fetch_manifests", "call_01A/foo");
+    assert_eq!(normalized, "sys.mcp_spill.fetch_manifests.call_01a_foo");
+    assert!(
+        normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
+    );
+
+    let multi = "hello € world 🚀";
+    for max_bytes in 0..=multi.len() + 2 {
+        let prefix = utf8_safe_prefix(multi, max_bytes);
+        assert!(prefix.len() <= max_bytes);
+        assert!(multi.starts_with(prefix));
+    }
+
+    assert_eq!(IO_DEADLINES_KEY, "silicore:io_deadlines");
+    assert!(
+        IO_BARRIER_RECORD_LUA.contains("local removed = redis.call(\"SREM\", KEYS[1], ARGV[1])")
+    );
+    assert!(IO_BARRIER_RECORD_LUA.contains("return -1"));
+    assert!(IO_BARRIER_RECORD_LUA.contains("return redis.call(\"SCARD\", KEYS[1])"));
+}
+
+#[test]
+fn l1_assembly_accounts_for_b_cont_budget() {
+    let job_id = Uuid::parse_str("019b4a10-7c2e-7000-8000-000000000001").unwrap();
+    let task = TaskNode {
+        id: "resume_me".to_owned(),
+        capability: CapabilityClass::McpIo,
+        priority: 100,
+        depends_on: vec![],
+        instruction: "Resume".to_owned(), // 1 token
+        memory_reads: vec![MemorySliceRef {
+            key: "doc.in".to_owned(),
+            max_tokens: 100,
+            required: true,
+        }],
+        memory_writes: vec!["doc.out".to_owned()],
+        mcp_permissions: vec![],
+        timeout_ms: 10_000,
+        retry_policy: RetryPolicy::default(),
+    };
+
+    let cont = vec![ContinuationTurn {
+        round: 1,
+        assistant_message: json!({ "role": "assistant", "content": "calling tool" }),
+        tool_results: vec![ToolResultEnvelope {
+            call_id: "c1".to_owned(),
+            status: ToolResultStatus::Ok,
+            error_code: None,
+            latency_ms: 12,
+            truncated: false,
+            spill_key: None,
+            content: json!("alpha beta gamma delta epsilon"),
+        }],
+    }];
+
+    let b_cont = estimate_continuation_tokens(&cont);
+    assert!(b_cont > 10, "expected positive B_cont, got {b_cont}");
+
+    let base_static = SYSTEM_HEADER_TOKENS + 1;
+    let reserved_out = 100u32;
+
+    let err = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        (base_static + reserved_out as usize + b_cont - 1) as u32,
+        reserved_out,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+        vec![],
+        cont.clone(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
+
+    let mut resolved = BTreeMap::new();
+    let payload = (1..=20)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    resolved.insert(
+        "doc.in".to_owned(),
+        ResolvedSlice {
+            version: 1,
+            payload,
+        },
+    );
+
+    let frame = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        (base_static + reserved_out as usize + b_cont + 6) as u32,
+        reserved_out,
+        &resolved,
+        BTreeMap::new(),
+        vec![],
+        cont.clone(),
+    )
+    .expect("fits with 6 tokens left for slices after B_cont");
+    assert_eq!(frame.continuation, cont);
     assert!(
         frame.slices[0]
             .content

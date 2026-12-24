@@ -13,6 +13,25 @@ pub const RETRY_QUEUE_KEY: &str = "silicore:retryq";
 /// Set of currently active (`RUNNING`) job UUID strings (`v0.2.0`).
 pub const ACTIVE_JOBS_KEY: &str = "silicore:jobs:active";
 
+/// Global sorted set of `"{job_id}:{task_id}"` members in `SUSPENDED_IO`, scored by `deadline_ms`.
+pub const IO_DEADLINES_KEY: &str = "silicore:io_deadlines";
+
+/// Atomic fan-in barrier script recording one completed MCP tool call (`RFC-003 §5.3`).
+///
+/// Returns:
+/// - `-1` if `call_id` was not present in `pending` (stale, duplicate, aborted, or timed out).
+/// - `>= 0` equal to remaining pending count (`0` means this caller won the fan-in barrier).
+pub const IO_BARRIER_RECORD_LUA: &str = r#"-- KEYS[1]: silicore:job:{job_id}:io:{task_id}:pending
+-- KEYS[2]: silicore:job:{job_id}:io:{task_id}:results
+-- ARGV[1]: call_id
+-- ARGV[2]: serialized ToolResultEnvelope JSON
+local removed = redis.call("SREM", KEYS[1], ARGV[1])
+if removed == 0 then
+    return -1 -- Stale, duplicate, or already aborted/timed out
+end
+redis.call("HSET", KEYS[2], ARGV[1], ARGV[2])
+return redis.call("SCARD", KEYS[1]) -- 0 means this caller won the fan-in barrier"#;
+
 /// Atomic Redis Lua compare-and-swap commit script (`RFC-001 §4.3`).
 pub const CAS_COMMIT_LUA: &str = r#"-- KEYS[1]: silicore:job:{job_id}:mem:{out_key}
 -- ARGV[1]: expected_version (u64)

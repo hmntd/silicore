@@ -5,13 +5,27 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MockArgs {
     delay_ms: u64,
     oversized_bytes: usize,
     crash_after: u64,
     crash_mid_call: bool,
+    crash_once_file: Option<String>,
     emit_stderr: bool,
+}
+
+fn should_crash(args: &MockArgs, count: u64) -> bool {
+    if args.crash_after == 0 || count < args.crash_after {
+        return false;
+    }
+    if let Some(marker) = &args.crash_once_file {
+        if std::path::Path::new(marker).exists() {
+            return false;
+        }
+        let _ = std::fs::write(marker, "crashed");
+    }
+    true
 }
 
 fn parse_args() -> Result<MockArgs, String> {
@@ -19,6 +33,7 @@ fn parse_args() -> Result<MockArgs, String> {
     let mut oversized_bytes = 0usize;
     let mut crash_after = 0u64;
     let mut crash_mid_call = false;
+    let mut crash_once_file: Option<String> = None;
     let mut emit_stderr = false;
 
     let mut args = std::env::args().skip(1);
@@ -48,6 +63,12 @@ fn parse_args() -> Result<MockArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --crash-after: {val}"))?;
             }
+            "--crash-once-file" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --crash-once-file".to_owned())?;
+                crash_once_file = Some(val);
+            }
             "--crash-mid-call" => {
                 crash_mid_call = true;
             }
@@ -67,6 +88,7 @@ fn parse_args() -> Result<MockArgs, String> {
         oversized_bytes,
         crash_after,
         crash_mid_call,
+        crash_once_file,
         emit_stderr,
     })
 }
@@ -263,6 +285,7 @@ fn main() {
 
                 let stdout = Arc::clone(&stdout);
                 let call_counter = Arc::clone(&call_counter);
+                let args = args.clone();
                 std::thread::spawn(move || {
                     if args.emit_stderr {
                         eprintln!("[silicore-mock-mcp] tools/call {tool_name}");
@@ -273,7 +296,7 @@ fn main() {
                         .and_then(Value::as_u64)
                         .unwrap_or(args.delay_ms);
 
-                    if args.crash_after > 0 && count >= args.crash_after && args.crash_mid_call {
+                    if args.crash_mid_call && should_crash(&args, count) {
                         std::thread::sleep(Duration::from_millis(25));
                         std::process::exit(1);
                     }
@@ -290,7 +313,7 @@ fn main() {
                     });
                     write_json(&stdout, &resp);
 
-                    if args.crash_after > 0 && count >= args.crash_after && !args.crash_mid_call {
+                    if !args.crash_mid_call && should_crash(&args, count) {
                         std::process::exit(1);
                     }
                 });

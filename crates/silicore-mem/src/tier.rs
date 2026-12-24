@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::continuation::ContinuationTurn;
 use serde::{Deserialize, Serialize};
 use silicore_dag::TaskNode;
 use thiserror::Error;
+
 use uuid::Uuid;
 
 /// Maximum inline payload byte size permitted in L3 Redis before paging out to RAM (`RFC-001 §4.4`).
@@ -100,6 +102,8 @@ pub struct L1Frame {
     pub slices: Vec<L1Slice>,
     #[serde(default)]
     pub allowed_tools: Vec<L1ToolSchema>,
+    #[serde(default)]
+    pub continuation: Vec<ContinuationTurn>,
     pub read_versions: BTreeMap<String, u64>,
     pub expected_write_versions: BTreeMap<String, u64>,
     pub max_output_tokens: u32,
@@ -111,6 +115,16 @@ pub fn estimate_tools_tokens(allowed_tools: &[L1ToolSchema]) -> usize {
         return 0;
     }
     serde_json::to_string_pretty(allowed_tools)
+        .map(|json| estimate_tokens(&json))
+        .unwrap_or(0)
+}
+
+/// Estimates token cost `B_cont` for serialized `SUSPENDED_IO` continuation turns.
+pub fn estimate_continuation_tokens(continuation: &[ContinuationTurn]) -> usize {
+    if continuation.is_empty() {
+        return 0;
+    }
+    serde_json::to_string_pretty(continuation)
         .map(|json| estimate_tokens(&json))
         .unwrap_or(0)
 }
@@ -152,12 +166,14 @@ pub fn assemble_l1_from_resolved(
     resolved_reads: &BTreeMap<String, ResolvedSlice>,
     expected_write_versions: BTreeMap<String, u64>,
     mut allowed_tools: Vec<L1ToolSchema>,
+    continuation: Vec<ContinuationTurn>,
 ) -> Result<L1Frame, AssemblyError> {
     allowed_tools.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
 
     let static_tokens = SYSTEM_HEADER_TOKENS
         + estimate_tokens(&task.instruction)
-        + estimate_tools_tokens(&allowed_tools);
+        + estimate_tools_tokens(&allowed_tools)
+        + estimate_continuation_tokens(&continuation);
     let total_static = static_tokens.saturating_add(reserved_output_tokens as usize);
     let max_l1 = max_l1_tokens as usize;
 
@@ -210,6 +226,7 @@ pub fn assemble_l1_from_resolved(
         instruction: task.instruction.clone(),
         slices,
         allowed_tools,
+        continuation,
         read_versions,
         expected_write_versions,
         max_output_tokens: reserved_output_tokens,

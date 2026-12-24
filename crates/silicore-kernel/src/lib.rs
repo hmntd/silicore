@@ -1,3 +1,4 @@
+pub mod io_barrier;
 pub mod mcp;
 pub mod scheduler;
 pub mod state;
@@ -18,9 +19,11 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use silicore_dag::{CapabilityClass, TaskDag, TaskState, validate_dag};
 use silicore_mem::{
-    ACTIVE_JOBS_KEY, CasCommitOutcome, L1Frame, cas_commit_artifact, core_affinity, core_inbox,
-    core_lease, core_meta, core_pool, core_running, job_children, job_mem_keys, job_meta,
-    job_nodes, l3_artifact, run_queue, seed_initial_artifact, task_deps, task_state,
+    ACTIVE_JOBS_KEY, CasCommitOutcome, ContinuationState, IO_DEADLINES_KEY, L1Frame,
+    cas_commit_artifact, core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running,
+    io_pending, io_results, job_children, job_mem_keys, job_meta, job_nodes, l3_artifact,
+    load_continuation_state, run_queue, save_continuation_state, seed_initial_artifact, task_deps,
+    task_state,
 };
 use uuid::Uuid;
 
@@ -721,13 +724,6 @@ async fn submit_task_result_handler(
         }
     };
 
-    if matches!(result.outcome, WorkerOutcome::McpToolCall { .. }) {
-        return json_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "MCP bus execution is scheduled for v0.3.0",
-        );
-    }
-
     let mut redis = state.redis.clone();
     let tkey = task_state(result.job_id, &result.task_id);
     let tmeta: BTreeMap<String, String> = match redis.hgetall(&tkey).await {
@@ -829,7 +825,216 @@ async fn submit_task_result_handler(
     };
 
     match result.outcome {
-        WorkerOutcome::McpToolCall { .. } => unreachable!("handled above"),
+        WorkerOutcome::McpToolCall {
+            assistant_message,
+            tool_calls,
+        } => {
+            // 1. Validate non-empty & unique call_ids.
+            let mut seen_call_ids = HashSet::with_capacity(tool_calls.len());
+            let mut invalid_reason: Option<String> = None;
+            if tool_calls.is_empty() {
+                invalid_reason =
+                    Some("SCHEMA_VIOLATION: tool_calls must contain at least one call".to_owned());
+            } else {
+                for tc in &tool_calls {
+                    if tc.call_id.is_empty() {
+                        invalid_reason = Some(
+                            "SCHEMA_VIOLATION: tool_call.call_id must not be empty".to_owned(),
+                        );
+                        break;
+                    }
+                    if !seen_call_ids.insert(tc.call_id.as_str()) {
+                        invalid_reason = Some(format!(
+                            "SCHEMA_VIOLATION: duplicate tool_call.call_id {:?}",
+                            tc.call_id
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = invalid_reason {
+                return match handle_task_failure(
+                    &state,
+                    result.job_id,
+                    &result.task_id,
+                    result.attempt,
+                    true,
+                    Some(ExecutionErrorCode::SchemaViolation),
+                    &msg,
+                )
+                .await
+                {
+                    Ok(next_state) => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "status": next_state.as_str(), "error": msg })),
+                    )
+                        .into_response(),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+            }
+
+            // 2. Default-deny permission pre-check across all requested tool calls.
+            for tc in &tool_calls {
+                let requires_explicit = state.mcp_bus.requires_explicit_grant(&tc.server, &tc.tool);
+                if !silicore_mcp::is_tool_permitted(
+                    &task_node.mcp_permissions,
+                    &tc.server,
+                    &tc.tool,
+                    requires_explicit,
+                ) {
+                    tracing::warn!(
+                        job_id = %result.job_id,
+                        task_id = %result.task_id,
+                        server = %tc.server,
+                        tool = %tc.tool,
+                        requires_explicit,
+                        "ERR_MCP_PERMISSION_DENIED: unauthorized MCP_TOOL_CALL blocked before suspension"
+                    );
+                    io_barrier::cleanup_task_io_state(
+                        &mut redis,
+                        &state.io_barrier,
+                        result.job_id,
+                        &result.task_id,
+                    )
+                    .await;
+                    return match handle_task_failure(
+                        &state,
+                        result.job_id,
+                        &result.task_id,
+                        result.attempt,
+                        false,
+                        None,
+                        "ERR_MCP_PERMISSION_DENIED",
+                    )
+                    .await
+                    {
+                        Ok(next_state) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": next_state.as_str(),
+                                "error_code": "ERR_MCP_PERMISSION_DENIED",
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                    };
+                }
+            }
+
+            // 3. Infinite tool-loop guard (`max_io_rounds`).
+            let existing_cont =
+                match load_continuation_state(&mut redis, result.job_id, &result.task_id).await {
+                    Ok(c) => c,
+                    Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                };
+            let current_round = existing_cont.as_ref().map(|c| c.round).unwrap_or(0);
+            let prior_turns = existing_cont.map(|c| c.turns).unwrap_or_default();
+            let max_io_rounds = state.mcp_bus.bus_defaults().max_io_rounds;
+
+            if current_round >= max_io_rounds {
+                io_barrier::cleanup_task_io_state(
+                    &mut redis,
+                    &state.io_barrier,
+                    result.job_id,
+                    &result.task_id,
+                )
+                .await;
+                return match handle_task_failure(
+                    &state,
+                    result.job_id,
+                    &result.task_id,
+                    result.attempt,
+                    true,
+                    None,
+                    "ERR_MAX_IO_ROUNDS_EXCEEDED",
+                )
+                .await
+                {
+                    Ok(next_state) => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "status": next_state.as_str(),
+                            "error_code": "ERR_MAX_IO_ROUNDS_EXCEEDED",
+                        })),
+                    )
+                        .into_response(),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+            }
+
+            // 4. Persist SUSPENDED_IO continuation frame and spawn parallel fan-out.
+            let next_round = current_round.saturating_add(1);
+            let suspended_at_ms = now_ms();
+            let job_deadline_ms: u64 = jmeta
+                .get("deadline_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(u64::MAX);
+            let deadline_ms = suspended_at_ms
+                .saturating_add(task_node.timeout_ms)
+                .min(job_deadline_ms);
+            let pending_call_order: Vec<String> =
+                tool_calls.iter().map(|tc| tc.call_id.clone()).collect();
+            let pending_count = pending_call_order.len();
+
+            let cont_state = ContinuationState {
+                round: next_round,
+                max_io_rounds,
+                attempt: result.attempt,
+                turns: prior_turns,
+                pending_assistant_message: Some(serde_json::Value::Object(assistant_message)),
+                pending_call_order: pending_call_order.clone(),
+                suspended_at_ms,
+                deadline_ms,
+            };
+            if let Err(err) =
+                save_continuation_state(&mut redis, result.job_id, &result.task_id, &cont_state)
+                    .await
+            {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+            }
+
+            let pending_key = io_pending(result.job_id, &result.task_id);
+            let results_key = io_results(result.job_id, &result.task_id);
+            let member = task_member(result.job_id, &result.task_id);
+            let mut pipe = redis::pipe();
+            pipe.atomic().del(&pending_key).del(&results_key);
+            for cid in &pending_call_order {
+                pipe.sadd(&pending_key, cid);
+            }
+            pipe.zadd(IO_DEADLINES_KEY, member, deadline_ms as f64)
+                .hset_multiple(
+                    &tkey,
+                    &[
+                        ("state", TaskState::SuspendedIo.as_str().to_owned()),
+                        ("io_round", next_round.to_string()),
+                        ("resuming", "0".to_owned()),
+                    ],
+                )
+                .hdel(&tkey, "worker_id");
+            if let Err(err) = pipe.query_async::<()>(&mut redis).await {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+            }
+
+            io_barrier::spawn_fanout(
+                state.clone(),
+                result.job_id,
+                task_node,
+                result.attempt,
+                next_round,
+                deadline_ms,
+                tool_calls,
+            );
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "SUSPENDED_IO",
+                    "round": next_round,
+                    "pending_calls": pending_count,
+                })),
+            )
+                .into_response()
+        }
         WorkerOutcome::ExecutionError {
             error_code,
             message,
@@ -941,10 +1146,20 @@ async fn submit_task_result_handler(
                 }
             }
 
-            // Full commit succeeded -> mark task COMPLETED and unlock downstream children.
+            // Full commit succeeded -> clean up any IO state, mark COMPLETED, unlock children.
+            io_barrier::cleanup_task_io_state(
+                &mut redis,
+                &state.io_barrier,
+                result.job_id,
+                &result.task_id,
+            )
+            .await;
             if let Err(err) = redis::pipe()
                 .atomic()
-                .hset(&tkey, "state", TaskState::Completed.as_str())
+                .hset_multiple(
+                    &tkey,
+                    &[("state", TaskState::Completed.as_str()), ("resuming", "0")],
+                )
                 .hdel(&tkey, "worker_id")
                 .query_async::<()>(&mut redis)
                 .await

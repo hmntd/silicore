@@ -12,7 +12,7 @@ use crate::circuit::{CircuitError, SlidingWindowCircuitBreaker};
 use crate::client::{
     McpTransportClient, McpTransportError, PeripheralEvent, PeripheralEventHook, PeripheralSnapshot,
 };
-use crate::config::{McpServerConfig, PeripheralState, TOKEN_BUCKET_LUA};
+use crate::config::{BusDefaults, McpServerConfig, PeripheralState, TOKEN_BUCKET_LUA};
 use crate::permissions::is_tool_permitted;
 
 fn now_ms() -> u64 {
@@ -225,6 +225,7 @@ impl BusServerEntry {
 
 struct McpBusInner {
     servers: DashMap<String, Arc<BusServerEntry>>,
+    bus_defaults: std::sync::RwLock<BusDefaults>,
     rate_limiter: Arc<dyn RateLimiter>,
     state_sync: Option<PeripheralEventHook>,
 }
@@ -243,10 +244,47 @@ impl McpBus {
         Self {
             inner: Arc::new(McpBusInner {
                 servers: DashMap::new(),
+                bus_defaults: std::sync::RwLock::new(BusDefaults::default()),
                 rate_limiter,
                 state_sync,
             }),
         }
+    }
+
+    pub fn set_bus_defaults(&self, defaults: BusDefaults) {
+        if let Ok(mut guard) = self.inner.bus_defaults.write() {
+            *guard = defaults;
+        }
+    }
+
+    pub fn bus_defaults(&self) -> BusDefaults {
+        self.inner
+            .bus_defaults
+            .read()
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn requires_explicit_grant(&self, server_id: &str, tool: &str) -> bool {
+        self.inner
+            .servers
+            .get(server_id)
+            .and_then(|entry| {
+                entry
+                    .config
+                    .tool_policies
+                    .get(tool)
+                    .map(|p| p.requires_explicit_grant)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn max_response_bytes(&self, server_id: &str) -> usize {
+        self.inner
+            .servers
+            .get(server_id)
+            .map(|entry| entry.config.limits.max_response_bytes)
+            .unwrap_or(16_384)
     }
 
     pub fn register_server(&self, config: McpServerConfig, client: Arc<dyn McpTransportClient>) {

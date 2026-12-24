@@ -185,6 +185,10 @@ impl McpRegistry {
         }
 
         *self.inner.servers.write().await = kept;
+        self.inner.bus.set_bus_defaults(config.bus_defaults.clone());
+        self.inner
+            .bus
+            .set_bus_defaults(config.bus_defaults.clone());
         *self.inner.config.write().await = Some(config);
 
         Ok(self.list_servers().await)
