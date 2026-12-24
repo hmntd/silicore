@@ -1,3 +1,4 @@
+pub mod mcp;
 pub mod scheduler;
 pub mod state;
 pub mod telemetry;
@@ -1006,6 +1007,49 @@ async fn submit_task_result_handler(
     }
 }
 
+async fn list_mcp_servers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.mcp.list_servers().await)).into_response()
+}
+
+async fn reload_mcp_handler(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let config: silicore_mcp::McpBusConfig = if body.iter().all(u8::is_ascii_whitespace) {
+        let Ok(path) = std::env::var("SILICORE_MCP_CONFIG") else {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "empty body requires SILICORE_MCP_CONFIG to be set",
+            );
+        };
+        if path.trim().is_empty() {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "empty body requires SILICORE_MCP_CONFIG to be non-empty",
+            );
+        }
+        match crate::mcp::load_manifest_from_path(&path) {
+            Ok(cfg) => cfg,
+            Err(err) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, err),
+        }
+    } else {
+        match serde_json::from_slice::<silicore_mcp::McpBusConfig>(&body) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                return json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("invalid MCP bus config JSON: {err}"),
+                );
+            }
+        }
+    };
+
+    match state.mcp.apply_config(config).await {
+        Ok(summaries) => (StatusCode::OK, Json(summaries)).into_response(),
+        Err(err) => json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()),
+    }
+}
+
 /// Builds a stateless router exposing only `/healthz` and `/v1/dags/validate` (for unit tests).
 pub fn build_validation_router() -> Router {
     Router::new()
@@ -1013,7 +1057,7 @@ pub fn build_validation_router() -> Router {
         .route("/v1/dags/validate", post(validate_dag_handler))
 }
 
-/// Builds the full `v0.2.0` kernel HTTP router backed by Redis and PostgreSQL.
+/// Builds the full `v0.3.0` kernel HTTP router backed by Redis and PostgreSQL.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz_live))
@@ -1029,5 +1073,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/jobs", post(submit_job_handler))
         .route("/v1/jobs/{job_id}", get(get_job_handler))
         .route("/v1/tasks/result", post(submit_task_result_handler))
+        .route("/v1/mcp/servers", get(list_mcp_servers_handler))
+        .route("/v1/mcp/reload", post(reload_mcp_handler))
         .with_state(state)
 }

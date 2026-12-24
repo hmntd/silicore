@@ -80,6 +80,16 @@ pub struct L1Slice {
     pub content: String,
 }
 
+/// Allowlisted MCP tool schema injected into a worker core's L1 frame (`RFC-002 §4.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1ToolSchema {
+    pub server: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+}
+
 /// Self-contained execution frame dispatched by the kernel MMU to a worker core (`RFC-002 §4.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L1Frame {
@@ -88,9 +98,21 @@ pub struct L1Frame {
     pub attempt: u32,
     pub instruction: String,
     pub slices: Vec<L1Slice>,
+    #[serde(default)]
+    pub allowed_tools: Vec<L1ToolSchema>,
     pub read_versions: BTreeMap<String, u64>,
     pub expected_write_versions: BTreeMap<String, u64>,
     pub max_output_tokens: u32,
+}
+
+/// Estimates token cost `B_tools` for serialized allowlisted MCP tool schemas.
+pub fn estimate_tools_tokens(allowed_tools: &[L1ToolSchema]) -> usize {
+    if allowed_tools.is_empty() {
+        return 0;
+    }
+    serde_json::to_string_pretty(allowed_tools)
+        .map(|json| estimate_tokens(&json))
+        .unwrap_or(0)
 }
 
 /// Resolved raw slice fetched from L3 Redis or paged in from PostgreSQL RAM.
@@ -120,6 +142,7 @@ pub enum AssemblyError {
 }
 
 /// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_l1_from_resolved(
     job_id: Uuid,
     task: &TaskNode,
@@ -128,8 +151,13 @@ pub fn assemble_l1_from_resolved(
     reserved_output_tokens: u32,
     resolved_reads: &BTreeMap<String, ResolvedSlice>,
     expected_write_versions: BTreeMap<String, u64>,
+    mut allowed_tools: Vec<L1ToolSchema>,
 ) -> Result<L1Frame, AssemblyError> {
-    let static_tokens = SYSTEM_HEADER_TOKENS + estimate_tokens(&task.instruction);
+    allowed_tools.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
+
+    let static_tokens = SYSTEM_HEADER_TOKENS
+        + estimate_tokens(&task.instruction)
+        + estimate_tools_tokens(&allowed_tools);
     let total_static = static_tokens.saturating_add(reserved_output_tokens as usize);
     let max_l1 = max_l1_tokens as usize;
 
@@ -181,6 +209,7 @@ pub fn assemble_l1_from_resolved(
         attempt,
         instruction: task.instruction.clone(),
         slices,
+        allowed_tools,
         read_versions,
         expected_write_versions,
         max_output_tokens: reserved_output_tokens,

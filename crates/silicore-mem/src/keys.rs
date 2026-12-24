@@ -123,6 +123,11 @@ pub fn mcp_ratelimit(server_id: &str) -> String {
     format!("silicore:mcp:ratelimit:{server_id}")
 }
 
+/// Alias for [`mcp_ratelimit`] (`silicore:mcp:ratelimit:{server_id}`).
+pub fn mcp_rate_limit(server_id: &str) -> String {
+    mcp_ratelimit(server_id)
+}
+
 /// Logical artifact key for spilled oversized MCP tool responses (`RFC-003 §4.3`).
 pub fn mcp_spill_key(task_id: &str, call_id: &str) -> String {
     format!("sys.mcp_spill.{task_id}.{call_id}")

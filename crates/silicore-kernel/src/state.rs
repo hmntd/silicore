@@ -5,6 +5,8 @@ use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 
+use crate::mcp::McpRegistry;
+
 /// Runtime timing configuration for the kernel scheduler daemon.
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
@@ -30,6 +32,7 @@ impl Default for KernelConfig {
 pub struct AppState {
     pub redis: ConnectionManager,
     pub pg: PgPool,
+    pub mcp: McpRegistry,
     pub dispatch_notify: Arc<Notify>,
     pub inbox_notify: Arc<Notify>,
     pub config: KernelConfig,
@@ -37,9 +40,20 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(redis: ConnectionManager, pg: PgPool, config: KernelConfig) -> Self {
+        let mcp = McpRegistry::empty(redis.clone());
+        Self::with_mcp(redis, pg, config, mcp)
+    }
+
+    pub fn with_mcp(
+        redis: ConnectionManager,
+        pg: PgPool,
+        config: KernelConfig,
+        mcp: McpRegistry,
+    ) -> Self {
         Self {
             redis,
             pg,
+            mcp,
             dispatch_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
             config,

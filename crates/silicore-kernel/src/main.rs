@@ -1,6 +1,7 @@
 use std::env;
 
 use silicore_kernel::build_router;
+use silicore_kernel::mcp::McpRegistry;
 use silicore_kernel::scheduler::spawn_background_tasks;
 use silicore_kernel::state::{AppState, KernelConfig};
 use sqlx::postgres::PgPoolOptions;
@@ -30,14 +31,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&database_url)
         .await?;
 
-    let state = AppState::new(redis, pg, KernelConfig::default());
+    let mcp = McpRegistry::from_env(redis.clone()).await?;
+    let state = AppState::with_mcp(redis, pg, KernelConfig::default(), mcp);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let bg_tasks = spawn_background_tasks(state.clone(), shutdown_rx);
 
     let listener = TcpListener::bind(&bind_addr).await?;
     info!(%bind_addr, version = env!("CARGO_PKG_VERSION"), "silicore-kernel listening");
 
-    axum::serve(listener, build_router(state))
+    axum::serve(listener, build_router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
@@ -45,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for handle in bg_tasks {
         let _ = handle.await;
     }
+    state.mcp.shutdown_all().await;
 
     Ok(())
 }

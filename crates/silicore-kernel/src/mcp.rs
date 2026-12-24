@@ -1,0 +1,332 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::sync::Arc;
+
+use redis::aio::ConnectionManager;
+use serde::{Deserialize, Serialize};
+use silicore_mcp::{
+    McpBusConfig, McpConfigError, McpServerConfig, McpToolDefinition, McpTransport,
+    PeripheralEvent, PeripheralEventHook, PeripheralSnapshot, PeripheralState,
+    StdioPeripheralSupervisor, validate_bus_config,
+};
+use silicore_mem::{mcp_server_state, mcp_server_tools};
+use tokio::sync::{Mutex, RwLock};
+use tracing::{info, warn};
+
+/// HTTP summary returned by `GET /v1/mcp/servers` and `POST /v1/mcp/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSummary {
+    pub server_id: String,
+    pub transport_type: String,
+    pub status: PeripheralState,
+    pub cached_tool_count: usize,
+    pub last_probe_ms: u64,
+    pub failure_count: u64,
+}
+
+enum ServerEntry {
+    Stdio {
+        config: McpServerConfig,
+        supervisor: Arc<StdioPeripheralSupervisor>,
+    },
+    SsePlaceholder {
+        config: McpServerConfig,
+    },
+}
+
+impl ServerEntry {
+    fn config(&self) -> &McpServerConfig {
+        match self {
+            Self::Stdio { config, .. } | Self::SsePlaceholder { config } => config,
+        }
+    }
+
+    fn summary(&self) -> McpServerSummary {
+        match self {
+            Self::Stdio { supervisor, .. } => {
+                let snap = supervisor.snapshot();
+                McpServerSummary {
+                    server_id: snap.server_id,
+                    transport_type: snap.transport_type.to_owned(),
+                    status: snap.state,
+                    cached_tool_count: snap.cached_tool_count,
+                    last_probe_ms: snap.last_probe_ms,
+                    failure_count: snap.failure_count,
+                }
+            }
+            Self::SsePlaceholder { config } => McpServerSummary {
+                server_id: config.server_id.clone(),
+                transport_type: "sse".to_owned(),
+                status: PeripheralState::Disconnected,
+                cached_tool_count: 0,
+                last_probe_ms: 0,
+                failure_count: 0,
+            },
+        }
+    }
+}
+
+struct McpRegistryInner {
+    redis: ConnectionManager,
+    reload_lock: Mutex<()>,
+    config: RwLock<Option<McpBusConfig>>,
+    servers: RwLock<BTreeMap<String, ServerEntry>>,
+}
+
+/// Kernel-managed MCP peripheral registry, lifecycle supervisor, and Redis cache publisher.
+#[derive(Clone)]
+pub struct McpRegistry {
+    inner: Arc<McpRegistryInner>,
+}
+
+impl McpRegistry {
+    pub fn empty(redis: ConnectionManager) -> Self {
+        Self {
+            inner: Arc::new(McpRegistryInner {
+                redis,
+                reload_lock: Mutex::new(()),
+                config: RwLock::new(None),
+                servers: RwLock::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Loads and starts peripherals configured by `SILICORE_MCP_CONFIG` (optional).
+    pub async fn from_env(redis: ConnectionManager) -> Result<Self, String> {
+        let registry = Self::empty(redis);
+        let Ok(path) = env::var("SILICORE_MCP_CONFIG") else {
+            return Ok(registry);
+        };
+        if path.trim().is_empty() {
+            return Ok(registry);
+        }
+
+        let config = load_manifest_from_path(&path)?;
+        registry
+            .apply_config(config)
+            .await
+            .map_err(|e| format!("invalid MCP config in {path:?}: {e}"))?;
+        info!(path = %path, "loaded SILICORE_MCP_CONFIG");
+        Ok(registry)
+    }
+
+    /// Validates `config`, shuts down removed/changed peripherals, starts added/changed ones,
+    /// and preserves unchanged peripherals without interruption.
+    pub async fn apply_config(
+        &self,
+        config: McpBusConfig,
+    ) -> Result<Vec<McpServerSummary>, McpConfigError> {
+        validate_bus_config(&config)?;
+
+        let _guard = self.inner.reload_lock.lock().await;
+
+        let desired: BTreeMap<String, McpServerConfig> = config
+            .servers
+            .iter()
+            .cloned()
+            .map(|s| (s.server_id.clone(), s))
+            .collect();
+
+        // Partition existing servers into kept vs removed/changed under lock.
+        let (mut kept, to_stop) = {
+            let mut existing = self.inner.servers.write().await;
+            let mut kept = BTreeMap::new();
+            let mut to_stop = Vec::new();
+            let old_entries = std::mem::take(&mut *existing);
+            for (server_id, entry) in old_entries {
+                if desired.get(&server_id) == Some(entry.config()) {
+                    kept.insert(server_id, entry);
+                } else {
+                    let removed_completely = !desired.contains_key(&server_id);
+                    to_stop.push((server_id, entry, removed_completely));
+                }
+            }
+            (kept, to_stop)
+        };
+
+        // Shut down removed/changed supervisors BEFORE spawning replacements so stale STOPPED
+        // state transitions cannot overwrite fresh Redis entries.
+        for (server_id, entry, removed_completely) in to_stop {
+            if let ServerEntry::Stdio { supervisor, .. } = entry {
+                let _ = supervisor.shutdown().await;
+            }
+            if removed_completely {
+                delete_server_redis_keys(&self.inner.redis, &server_id).await;
+            }
+        }
+
+        // Start added/changed servers.
+        for (server_id, server_cfg) in desired {
+            if kept.contains_key(&server_id) {
+                continue;
+            }
+            match &server_cfg.transport {
+                McpTransport::Stdio { .. } => {
+                    let hook = build_redis_hook(self.inner.redis.clone());
+                    match StdioPeripheralSupervisor::spawn(server_cfg.clone(), Some(hook)) {
+                        Ok(supervisor) => {
+                            kept.insert(
+                                server_id,
+                                ServerEntry::Stdio {
+                                    config: server_cfg,
+                                    supervisor: Arc::new(supervisor),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            warn!(server_id = %server_id, error = %err, "failed to start stdio supervisor");
+                        }
+                    }
+                }
+                McpTransport::Sse { .. } => {
+                    warn!(
+                        server_id = %server_id,
+                        "SSE MCP transport ships in Phase 3.2; registering peripheral as DISCONNECTED"
+                    );
+                    let snap = PeripheralSnapshot {
+                        server_id: server_id.clone(),
+                        transport_type: "sse",
+                        state: PeripheralState::Disconnected,
+                        failure_count: 0,
+                        last_probe_ms: 0,
+                        cached_tool_count: 0,
+                    };
+                    write_server_state(&self.inner.redis, &snap).await;
+                    kept.insert(
+                        server_id,
+                        ServerEntry::SsePlaceholder { config: server_cfg },
+                    );
+                }
+            }
+        }
+
+        *self.inner.servers.write().await = kept;
+        *self.inner.config.write().await = Some(config);
+
+        Ok(self.list_servers().await)
+    }
+
+    pub async fn list_servers(&self) -> Vec<McpServerSummary> {
+        let guard = self.inner.servers.read().await;
+        guard.values().map(ServerEntry::summary).collect()
+    }
+
+    pub async fn config_snapshot(&self) -> Option<McpBusConfig> {
+        self.inner.config.read().await.clone()
+    }
+
+    pub async fn get_stdio_supervisor(
+        &self,
+        server_id: &str,
+    ) -> Option<Arc<StdioPeripheralSupervisor>> {
+        let guard = self.inner.servers.read().await;
+        match guard.get(server_id) {
+            Some(ServerEntry::Stdio { supervisor, .. }) => Some(Arc::clone(supervisor)),
+            _ => None,
+        }
+    }
+
+    /// Gracefully drains and shuts down all active MCP peripheral supervisors.
+    pub async fn shutdown_all(&self) {
+        let _guard = self.inner.reload_lock.lock().await;
+        let entries = {
+            let mut guard = self.inner.servers.write().await;
+            std::mem::take(&mut *guard)
+        };
+        for (_server_id, entry) in entries {
+            if let ServerEntry::Stdio { supervisor, .. } = entry {
+                let _ = supervisor.shutdown().await;
+            }
+        }
+    }
+}
+
+pub fn load_manifest_from_path(path: &str) -> Result<McpBusConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read MCP config file {path:?}: {e}"))?;
+    let cfg: McpBusConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse MCP config JSON in {path:?}: {e}"))?;
+    validate_bus_config(&cfg).map_err(|e| format!("invalid MCP config in {path:?}: {e}"))?;
+    Ok(cfg)
+}
+
+fn build_redis_hook(redis: ConnectionManager) -> PeripheralEventHook {
+    Arc::new(move |event| {
+        let redis = redis.clone();
+        Box::pin(async move {
+            match event {
+                PeripheralEvent::StateChanged(snapshot) => {
+                    write_server_state(&redis, &snapshot).await;
+                }
+                PeripheralEvent::ToolsDiscovered { snapshot, tools } => {
+                    write_server_tools_and_state(&redis, &snapshot, &tools).await;
+                }
+            }
+        })
+    })
+}
+
+async fn write_server_state(redis: &ConnectionManager, snapshot: &PeripheralSnapshot) {
+    let mut conn = redis.clone();
+    let state_key = mcp_server_state(&snapshot.server_id);
+    let res: Result<(), redis::RedisError> = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            &state_key,
+            &[
+                ("status", snapshot.state.as_str().to_owned()),
+                ("transport", snapshot.transport_type.to_owned()),
+                ("last_probe_ms", snapshot.last_probe_ms.to_string()),
+                ("failure_count", snapshot.failure_count.to_string()),
+            ],
+        )
+        .query_async(&mut conn)
+        .await;
+    if let Err(err) = res {
+        warn!(server_id = %snapshot.server_id, error = %err, "failed to update MCP server state in Redis");
+    }
+}
+
+async fn write_server_tools_and_state(
+    redis: &ConnectionManager,
+    snapshot: &PeripheralSnapshot,
+    tools: &[McpToolDefinition],
+) {
+    let mut conn = redis.clone();
+    let state_key = mcp_server_state(&snapshot.server_id);
+    let tools_key = mcp_server_tools(&snapshot.server_id);
+
+    let mut pipe = redis::pipe();
+    pipe.atomic().del(&tools_key);
+    for tool in tools {
+        if let Ok(json) = serde_json::to_string(tool) {
+            pipe.hset(&tools_key, &tool.name, json);
+        }
+    }
+    pipe.hset_multiple(
+        &state_key,
+        &[
+            ("status", snapshot.state.as_str().to_owned()),
+            ("transport", snapshot.transport_type.to_owned()),
+            ("last_probe_ms", snapshot.last_probe_ms.to_string()),
+            ("failure_count", snapshot.failure_count.to_string()),
+        ],
+    );
+
+    if let Err(err) = pipe.query_async::<()>(&mut conn).await {
+        warn!(server_id = %snapshot.server_id, error = %err, "failed to cache MCP tools in Redis");
+    }
+}
+
+async fn delete_server_redis_keys(redis: &ConnectionManager, server_id: &str) {
+    let mut conn = redis.clone();
+    let res: Result<(), redis::RedisError> = redis::pipe()
+        .atomic()
+        .del(mcp_server_state(server_id))
+        .del(mcp_server_tools(server_id))
+        .query_async(&mut conn)
+        .await;
+    if let Err(err) = res {
+        warn!(server_id = %server_id, error = %err, "failed to remove MCP Redis keys");
+    }
+}

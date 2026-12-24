@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
+use serde_json::json;
 use silicore_dag::{CapabilityClass, MemorySliceRef, RetryPolicy, TaskNode};
 use silicore_mem::{
-    ACTIVE_JOBS_KEY, AssemblyError, CAS_COMMIT_LUA, L3_INLINE_MAX_BYTES, L3MemoryRecord,
-    MemoryTier, RETRY_QUEUE_KEY, ResolvedSlice, SYSTEM_HEADER_TOKENS, TELEMETRY_GLOBAL_STREAM,
-    TELEMETRY_SEQ_KEY, assemble_l1_from_resolved, continuation_frame, core_affinity, core_inbox,
-    core_lease, core_meta, core_pool, core_running, io_pending, io_results, job_children,
-    job_events, job_mem_keys, job_meta, job_nodes, l3_artifact, mcp_ratelimit, mcp_server_state,
+    ACTIVE_JOBS_KEY, AssemblyError, CAS_COMMIT_LUA, L1ToolSchema, L3_INLINE_MAX_BYTES,
+    L3MemoryRecord, MemoryTier, RETRY_QUEUE_KEY, ResolvedSlice, SYSTEM_HEADER_TOKENS,
+    TELEMETRY_GLOBAL_STREAM, TELEMETRY_SEQ_KEY, assemble_l1_from_resolved, continuation_frame,
+    core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running,
+    estimate_tools_tokens, io_pending, io_results, job_children, job_events, job_mem_keys,
+    job_meta, job_nodes, l3_artifact, mcp_rate_limit, mcp_ratelimit, mcp_server_state,
     mcp_server_tools, mcp_spill_key, run_queue, task_deps, task_state, truncate_deterministic,
 };
 use uuid::Uuid;
@@ -74,6 +76,7 @@ fn redis_key_formatters_match_rfcs() {
     assert_eq!(mcp_server_state("fs"), "silicore:mcp:server:fs:state");
     assert_eq!(mcp_server_tools("fs"), "silicore:mcp:server:fs:tools");
     assert_eq!(mcp_ratelimit("fs"), "silicore:mcp:ratelimit:fs");
+    assert_eq!(mcp_rate_limit("fs"), "silicore:mcp:ratelimit:fs");
     assert_eq!(mcp_spill_key("t1", "call_01"), "sys.mcp_spill.t1.call_01");
     assert_eq!(RETRY_QUEUE_KEY, "silicore:retryq");
     assert_eq!(ACTIVE_JOBS_KEY, "silicore:jobs:active");
@@ -135,6 +138,7 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
         100,
         &BTreeMap::new(),
         BTreeMap::new(),
+        vec![],
     )
     .unwrap_err();
     assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
@@ -148,6 +152,7 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
         512,
         &BTreeMap::new(),
         BTreeMap::new(),
+        vec![],
     )
     .unwrap_err();
     assert_eq!(
@@ -171,8 +176,17 @@ fn l1_assembly_enforces_budget_truncation_and_required_slices() {
     let mut expected_writes = BTreeMap::new();
     expected_writes.insert("out.summary".to_owned(), 0);
 
-    let frame =
-        assemble_l1_from_resolved(job_id, &task, 1, 4096, 512, &resolved, expected_writes).unwrap();
+    let frame = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        4096,
+        512,
+        &resolved,
+        expected_writes,
+        vec![],
+    )
+    .unwrap();
     assert_eq!(frame.slices.len(), 1);
     assert_eq!(frame.read_versions.get("doc.big"), Some(&3));
     assert_eq!(frame.expected_write_versions.get("out.summary"), Some(&0));
@@ -239,5 +253,115 @@ fn l3_paging_threshold_and_ram_pointer() {
     assert_eq!(
         L3MemoryRecord::ram_pointer_uri(job_id, "deps.manifest", 3),
         "pg://artifacts/019b4a10-7c2e-7000-8000-000000000001/deps.manifest/3"
+    );
+}
+
+#[test]
+fn l1_assembly_accounts_for_b_tools_and_sorts_allowed_tools() {
+    let job_id = Uuid::parse_str("019b4a10-7c2e-7000-8000-000000000001").unwrap();
+    let task = TaskNode {
+        id: "with_tools".to_owned(),
+        capability: CapabilityClass::McpIo,
+        priority: 100,
+        depends_on: vec![],
+        instruction: "Use tools".to_owned(), // 2 tokens
+        memory_reads: vec![MemorySliceRef {
+            key: "doc.in".to_owned(),
+            max_tokens: 100,
+            required: true,
+        }],
+        memory_writes: vec!["doc.out".to_owned()],
+        mcp_permissions: vec!["alpha:*".to_owned(), "beta:ping".to_owned()],
+        timeout_ms: 10_000,
+        retry_policy: RetryPolicy::default(),
+    };
+
+    let tools = vec![
+        L1ToolSchema {
+            server: "beta".to_owned(),
+            name: "ping".to_owned(),
+            description: Some("Ping service".to_owned()),
+            input_schema: json!({ "type": "object", "properties": { "host": { "type": "string" } } }),
+        },
+        L1ToolSchema {
+            server: "alpha".to_owned(),
+            name: "zebra".to_owned(),
+            description: None,
+            input_schema: json!({ "type": "object" }),
+        },
+        L1ToolSchema {
+            server: "alpha".to_owned(),
+            name: "apple".to_owned(),
+            description: Some("Pick apple".to_owned()),
+            input_schema: json!({ "type": "object", "properties": { "count": { "type": "integer" } } }),
+        },
+    ];
+
+    let b_tools = estimate_tools_tokens(&tools);
+    assert!(
+        b_tools > 10,
+        "expected meaningful B_tools estimate, got {b_tools}"
+    );
+
+    let base_static = SYSTEM_HEADER_TOKENS + 2;
+    let reserved_out = 100u32;
+
+    // Without enough room for B_tools -> ContextBudgetExceeded.
+    let tight_max = (base_static + reserved_out as usize + b_tools - 1) as u32;
+    let err = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        tight_max,
+        reserved_out,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+        tools.clone(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AssemblyError::ContextBudgetExceeded { .. }));
+
+    // With exactly 6 tokens left for slices after B_tools, a 20-token slice truncates to 6.
+    let slice_budget = 6usize;
+    let exact_max = (base_static + reserved_out as usize + b_tools + slice_budget) as u32;
+    let mut resolved = BTreeMap::new();
+    let payload = (1..=20)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    resolved.insert(
+        "doc.in".to_owned(),
+        ResolvedSlice {
+            version: 1,
+            payload,
+        },
+    );
+
+    let frame = assemble_l1_from_resolved(
+        job_id,
+        &task,
+        1,
+        exact_max,
+        reserved_out,
+        &resolved,
+        BTreeMap::new(),
+        tools,
+    )
+    .expect("fits with 6 tokens left for slice");
+
+    // allowed_tools must be sorted deterministically by (server, name).
+    let order: Vec<(&str, &str)> = frame
+        .allowed_tools
+        .iter()
+        .map(|t| (t.server.as_str(), t.name.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![("alpha", "apple"), ("alpha", "zebra"), ("beta", "ping")]
+    );
+    assert!(
+        frame.slices[0]
+            .content
+            .contains("[SILICORE_MMU_TRUNCATED: omitted 14 tokens of key=\"doc.in\" v1]")
     );
 }

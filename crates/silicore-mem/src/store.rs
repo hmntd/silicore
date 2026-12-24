@@ -1,16 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 use silicore_dag::TaskNode;
+use silicore_mcp::{McpBusConfig, McpToolDefinition, is_tool_permitted};
 use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::keys::{CAS_COMMIT_LUA, job_mem_keys, l3_artifact};
+use crate::keys::{CAS_COMMIT_LUA, job_mem_keys, l3_artifact, mcp_server_tools};
 use crate::tier::{
-    AssemblyError, L1Frame, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier, ResolvedSlice,
-    assemble_l1_from_resolved, estimate_tokens,
+    AssemblyError, L1Frame, L1ToolSchema, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier,
+    ResolvedSlice, assemble_l1_from_resolved, estimate_tokens,
 };
 
 #[derive(Debug, Error)]
@@ -169,8 +170,9 @@ pub async fn page_in_artifact(
     Ok(row.map(|(payload,)| payload))
 }
 
-/// Loads required/optional `memory_reads` from L3/RAM, captures `expected_write_versions`,
-/// and builds a bounded `L1Frame` (`RFC-002 §4.2`).
+/// Loads required/optional `memory_reads` from L3/RAM, injects allowlisted MCP tool schemas
+/// from Redis, captures `expected_write_versions`, and builds a bounded `L1Frame` (`RFC-002 §4.2`).
+#[allow(clippy::too_many_arguments)]
 pub async fn assemble_l1_frame(
     redis: &mut ConnectionManager,
     pg: &PgPool,
@@ -179,7 +181,60 @@ pub async fn assemble_l1_frame(
     attempt: u32,
     max_l1_tokens: u32,
     reserved_output_tokens: u32,
+    mcp_config: Option<&McpBusConfig>,
 ) -> Result<L1Frame, AssemblyError> {
+    let mut allowed_tools = Vec::new();
+    if !task.mcp_permissions.is_empty() {
+        let mut servers: BTreeSet<&str> = BTreeSet::new();
+        for entry in &task.mcp_permissions {
+            if let Some((server_id, _)) = entry.split_once(':')
+                && !server_id.is_empty()
+            {
+                servers.insert(server_id);
+            }
+        }
+
+        for server_id in servers {
+            let tools_key = mcp_server_tools(server_id);
+            let cached: BTreeMap<String, String> = redis
+                .hgetall(&tools_key)
+                .await
+                .map_err(|e| AssemblyError::Storage(e.to_string()))?;
+
+            let server_cfg =
+                mcp_config.and_then(|cfg| cfg.servers.iter().find(|s| s.server_id == server_id));
+
+            for (_tool_name, raw_json) in cached {
+                let tool: McpToolDefinition = serde_json::from_str(&raw_json).map_err(|e| {
+                    AssemblyError::Storage(format!(
+                        "invalid cached tool definition on {tools_key}: {e}"
+                    ))
+                })?;
+
+                let requires_explicit_grant = server_cfg
+                    .and_then(|cfg| cfg.tool_policies.get(&tool.name))
+                    .map(|policy| policy.requires_explicit_grant)
+                    .unwrap_or(false);
+
+                if is_tool_permitted(
+                    &task.mcp_permissions,
+                    server_id,
+                    &tool.name,
+                    requires_explicit_grant,
+                ) {
+                    allowed_tools.push(L1ToolSchema {
+                        server: server_id.to_owned(),
+                        name: tool.name,
+                        description: tool.description,
+                        input_schema: tool.input_schema,
+                    });
+                }
+            }
+        }
+
+        allowed_tools.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
+    }
+
     let mut resolved_reads = BTreeMap::new();
 
     for slice_ref in &task.memory_reads {
@@ -235,5 +290,6 @@ pub async fn assemble_l1_frame(
         reserved_output_tokens,
         &resolved_reads,
         expected_write_versions,
+        allowed_tools,
     )
 }

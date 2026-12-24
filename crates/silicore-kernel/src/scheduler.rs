@@ -358,6 +358,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 .unwrap_or(0);
             let attempt = prev_attempt + 1;
 
+            let mcp_cfg = state.mcp.config_snapshot().await;
             let frame = match assemble_l1_frame(
                 &mut redis,
                 &state.pg,
@@ -366,6 +367,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 attempt,
                 chosen.max_l1_tokens,
                 chosen.reserved_output_tokens,
+                mcp_cfg.as_ref(),
             )
             .await
             {
