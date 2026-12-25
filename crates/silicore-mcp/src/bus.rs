@@ -223,11 +223,72 @@ impl BusServerEntry {
     }
 }
 
+/// Optional trace/job correlation context attached to an MCP tool call for kernel telemetry.
+#[derive(Debug, Clone, Default)]
+pub struct McpCallContext {
+    pub trace_id: Option<String>,
+    pub parent_span_id: Option<String>,
+    pub job_id: Option<String>,
+    pub task_id: Option<String>,
+    pub call_id: Option<String>,
+}
+
+/// Zero-kernel-dependency telemetry events emitted by [`McpBus`].
+#[derive(Debug, Clone)]
+pub enum McpTelemetryEvent {
+    CallStarted {
+        server_id: String,
+        tool: String,
+        call_id: String,
+        context: McpCallContext,
+    },
+    CallCompleted {
+        server_id: String,
+        tool: String,
+        call_id: String,
+        latency_ms: u64,
+        wait_ms: u64,
+        status: &'static str,
+        context: McpCallContext,
+    },
+    RateLimited {
+        server_id: String,
+        tool: String,
+        call_id: String,
+        wait_ms: u64,
+        context: McpCallContext,
+    },
+    CircuitTransition {
+        server_id: String,
+        from_state: PeripheralState,
+        to_state: PeripheralState,
+    },
+    PermissionDenied {
+        server_id: String,
+        tool: String,
+        violation_code: &'static str,
+        context: McpCallContext,
+    },
+    SchemaRejected {
+        server_id: String,
+        tool: String,
+        violation_code: &'static str,
+        context: McpCallContext,
+    },
+}
+
+/// Bridge sink implemented by `silicore-kernel` to forward [`McpTelemetryEvent`] records
+/// into the non-blocking kernel `TelemetryEmitter` without introducing a crate cycle.
+pub trait McpTelemetrySink: Send + Sync {
+    fn emit(&self, event: McpTelemetryEvent);
+}
+
 struct McpBusInner {
     servers: DashMap<String, Arc<BusServerEntry>>,
     bus_defaults: std::sync::RwLock<BusDefaults>,
     rate_limiter: Arc<dyn RateLimiter>,
     state_sync: Option<PeripheralEventHook>,
+    telemetry_sink: std::sync::RwLock<Option<Arc<dyn McpTelemetrySink>>>,
 }
 
 /// Zero-trust MCP execution controller enforcing permissions, schema checks, and 3-tier limits.
@@ -247,7 +308,23 @@ impl McpBus {
                 bus_defaults: std::sync::RwLock::new(BusDefaults::default()),
                 rate_limiter,
                 state_sync,
+                telemetry_sink: std::sync::RwLock::new(None),
             }),
+        }
+    }
+
+    /// Attaches a telemetry sink receiving MCP call, rate-limit, circuit, and security events.
+    pub fn set_telemetry_sink(&self, sink: Arc<dyn McpTelemetrySink>) {
+        if let Ok(mut guard) = self.inner.telemetry_sink.write() {
+            *guard = Some(sink);
+        }
+    }
+
+    fn emit_telemetry(&self, event: McpTelemetryEvent) {
+        if let Ok(guard) = self.inner.telemetry_sink.read()
+            && let Some(sink) = guard.as_ref()
+        {
+            sink.emit(event);
         }
     }
 
@@ -328,6 +405,19 @@ impl McpBus {
 
     /// Executes an MCP tool call through all security and backpressure gates (`RFC-003 §3–4`).
     pub async fn execute_tool_call(&self, req: ToolCallRequest) -> BusCallOutcome {
+        self.execute_tool_call_with_context(req, None).await
+    }
+
+    /// Executes an MCP tool call with optional trace/job correlation context forwarded to any
+    /// attached [`McpTelemetrySink`].
+    pub async fn execute_tool_call_with_context(
+        &self,
+        req: ToolCallRequest,
+        context: Option<McpCallContext>,
+    ) -> BusCallOutcome {
+        let ctx = context.unwrap_or_default();
+        let call_id = ctx.call_id.clone().unwrap_or_else(|| "direct".to_owned());
+
         // Gate 1: Server lookup & default-deny allowlist check.
         let Some(entry) = self
             .inner
@@ -360,6 +450,12 @@ impl McpBus {
                 requires_explicit_grant,
                 "ERR_MCP_PERMISSION_DENIED: unauthorized MCP tool invocation blocked"
             );
+            self.emit_telemetry(McpTelemetryEvent::PermissionDenied {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                violation_code: "ERR_MCP_PERMISSION_DENIED",
+                context: ctx,
+            });
             return BusCallOutcome::PermissionDenied {
                 server: req.server,
                 tool: req.tool,
@@ -370,6 +466,21 @@ impl McpBus {
         // Gate 2: Pre-dispatch JSON Schema argument validation against cached tools/list.
         let cached_tools = entry.client.cached_tools();
         let Some(tool_def) = cached_tools.iter().find(|t| t.name == req.tool) else {
+            self.emit_telemetry(McpTelemetryEvent::SchemaRejected {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                violation_code: "ERR_MCP_SCHEMA_INVALID",
+                context: ctx.clone(),
+            });
+            self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                call_id,
+                latency_ms: 0,
+                wait_ms: 0,
+                status: "ERROR",
+                context: ctx,
+            });
             return BusCallOutcome::ToolApplicationError {
                 error_code: "ERR_MCP_SCHEMA_INVALID".to_owned(),
                 message: format!(
@@ -398,6 +509,21 @@ impl McpBus {
                     compiled
                 }
                 Err(err) => {
+                    self.emit_telemetry(McpTelemetryEvent::SchemaRejected {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        violation_code: "ERR_MCP_SCHEMA_INVALID",
+                        context: ctx.clone(),
+                    });
+                    self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        call_id,
+                        latency_ms: 0,
+                        wait_ms: 0,
+                        status: "ERROR",
+                        context: ctx,
+                    });
                     return BusCallOutcome::ToolApplicationError {
                         error_code: "ERR_MCP_SCHEMA_INVALID".to_owned(),
                         message: format!("/: failed to compile inputSchema: {err}"),
@@ -408,6 +534,21 @@ impl McpBus {
         };
 
         if let Err(violations) = validate_with_compiled(&validator, &req.arguments) {
+            self.emit_telemetry(McpTelemetryEvent::SchemaRejected {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                violation_code: "ERR_MCP_SCHEMA_INVALID",
+                context: ctx.clone(),
+            });
+            self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                call_id,
+                latency_ms: 0,
+                wait_ms: 0,
+                status: "ERROR",
+                context: ctx,
+            });
             return BusCallOutcome::ToolApplicationError {
                 error_code: "ERR_MCP_SCHEMA_INVALID".to_owned(),
                 message: violations.join("; "),
@@ -428,6 +569,13 @@ impl McpBus {
         }
         let deadline = Instant::now() + effective_timeout;
 
+        self.emit_telemetry(McpTelemetryEvent::CallStarted {
+            server_id: req.server.clone(),
+            tool: req.tool.clone(),
+            call_id: call_id.clone(),
+            context: ctx.clone(),
+        });
+
         // Gate 4 (Tier 1): Sliding-window circuit breaker.
         let state_before = entry
             .circuit
@@ -443,14 +591,37 @@ impl McpBus {
                     .circuit
                     .effective_peripheral_state(entry.client.state());
                 if state_after != state_before {
+                    self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                        server_id: req.server.clone(),
+                        from_state: state_before,
+                        to_state: state_after,
+                    });
                     self.sync_state(&entry).await;
                 }
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: 0,
+                    status: "ERROR",
+                    context: ctx,
+                });
                 return BusCallOutcome::InfrastructureFault {
                     error_code: "ERR_MCP_CIRCUIT_OPEN",
                     message: format!("circuit breaker is open for server {:?}", req.server),
                 };
             }
             Err(CircuitError::WaitTimeout) => {
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: 0,
+                    status: "TIMEOUT",
+                    context: ctx,
+                });
                 return BusCallOutcome::InfrastructureFault {
                     error_code: "ERR_MCP_TIMEOUT",
                     message: "timed out waiting for HALF_OPEN circuit probe".to_owned(),
@@ -459,12 +630,31 @@ impl McpBus {
         };
 
         if circuit_permit.is_probe() {
+            let state_after = entry
+                .circuit
+                .effective_peripheral_state(entry.client.state());
+            if state_after != state_before {
+                self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                    server_id: req.server.clone(),
+                    from_state: state_before,
+                    to_state: state_after,
+                });
+            }
             self.sync_state(&entry).await;
         }
 
         // Gate 5 (Tier 2): Per-server concurrency semaphore.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                call_id,
+                latency_ms: 0,
+                wait_ms: 0,
+                status: "TIMEOUT",
+                context: ctx,
+            });
             return BusCallOutcome::InfrastructureFault {
                 error_code: "ERR_MCP_TIMEOUT",
                 message: "timeout elapsed before acquiring concurrency slot".to_owned(),
@@ -476,12 +666,30 @@ impl McpBus {
             {
                 Ok(Ok(permit)) => permit,
                 Ok(Err(_)) => {
+                    self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        call_id,
+                        latency_ms: 0,
+                        wait_ms: 0,
+                        status: "ERROR",
+                        context: ctx,
+                    });
                     return BusCallOutcome::InfrastructureFault {
                         error_code: "ERR_MCP_TRANSPORT_BROKEN",
                         message: "concurrency semaphore closed".to_owned(),
                     };
                 }
                 Err(_) => {
+                    self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        call_id,
+                        latency_ms: 0,
+                        wait_ms: 0,
+                        status: "TIMEOUT",
+                        context: ctx,
+                    });
                     return BusCallOutcome::InfrastructureFault {
                         error_code: "ERR_MCP_TIMEOUT",
                         message: "timed out waiting for MCP concurrency semaphore".to_owned(),
@@ -494,6 +702,15 @@ impl McpBus {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: rate_limit_wait_ms,
+                    status: "TIMEOUT",
+                    context: ctx,
+                });
                 return BusCallOutcome::InfrastructureFault {
                     error_code: "ERR_MCP_TIMEOUT",
                     message: "timed out waiting for MCP token bucket".to_owned(),
@@ -517,6 +734,15 @@ impl McpBus {
                 Ok(RateLimitDecision::Throttled { wait_ms }) => {
                     let wait = Duration::from_millis(wait_ms);
                     if wait >= remaining {
+                        self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                            server_id: req.server.clone(),
+                            tool: req.tool.clone(),
+                            call_id,
+                            latency_ms: 0,
+                            wait_ms: rate_limit_wait_ms,
+                            status: "TIMEOUT",
+                            context: ctx,
+                        });
                         return BusCallOutcome::InfrastructureFault {
                             error_code: "ERR_MCP_TIMEOUT",
                             message: format!(
@@ -524,10 +750,26 @@ impl McpBus {
                             ),
                         };
                     }
+                    self.emit_telemetry(McpTelemetryEvent::RateLimited {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        call_id: call_id.clone(),
+                        wait_ms,
+                        context: ctx.clone(),
+                    });
                     tokio::time::sleep(wait).await;
                     rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(wait_ms);
                 }
                 Err(err) => {
+                    self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                        server_id: req.server.clone(),
+                        tool: req.tool.clone(),
+                        call_id,
+                        latency_ms: 0,
+                        wait_ms: rate_limit_wait_ms,
+                        status: "ERROR",
+                        context: ctx,
+                    });
                     return BusCallOutcome::InfrastructureFault {
                         error_code: "ERR_MCP_TRANSPORT_BROKEN",
                         message: err,
@@ -539,6 +781,15 @@ impl McpBus {
         // Gate 7: Transport invocation & circuit state reconciliation.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                server_id: req.server.clone(),
+                tool: req.tool.clone(),
+                call_id,
+                latency_ms: 0,
+                wait_ms: rate_limit_wait_ms,
+                status: "TIMEOUT",
+                context: ctx,
+            });
             return BusCallOutcome::InfrastructureFault {
                 error_code: "ERR_MCP_TIMEOUT",
                 message: "timeout elapsed before invoking MCP transport".to_owned(),
@@ -560,8 +811,24 @@ impl McpBus {
                     .circuit
                     .effective_peripheral_state(entry.client.state());
                 if next != prev {
+                    self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                        server_id: req.server.clone(),
+                        from_state: prev,
+                        to_state: next,
+                    });
                     self.sync_state(&entry).await;
                 }
+
+                let status = if output.is_error { "ERROR" } else { "OK" };
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: output.latency_ms,
+                    wait_ms: rate_limit_wait_ms,
+                    status,
+                    context: ctx,
+                });
 
                 if output.is_error {
                     BusCallOutcome::ToolApplicationError {
@@ -587,8 +854,22 @@ impl McpBus {
                     .circuit
                     .effective_peripheral_state(entry.client.state());
                 if next != prev {
+                    self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                        server_id: req.server.clone(),
+                        from_state: prev,
+                        to_state: next,
+                    });
                     self.sync_state(&entry).await;
                 }
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: rate_limit_wait_ms,
+                    status: "ERROR",
+                    context: ctx,
+                });
                 BusCallOutcome::ToolApplicationError {
                     error_code: "ERR_MCP_TOOL_ERROR".to_owned(),
                     message: msg,
@@ -604,8 +885,22 @@ impl McpBus {
                     .circuit
                     .effective_peripheral_state(entry.client.state());
                 if next != prev {
+                    self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                        server_id: req.server.clone(),
+                        from_state: prev,
+                        to_state: next,
+                    });
                     self.sync_state(&entry).await;
                 }
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: rate_limit_wait_ms,
+                    status: "TIMEOUT",
+                    context: ctx,
+                });
                 BusCallOutcome::InfrastructureFault {
                     error_code: "ERR_MCP_TIMEOUT",
                     message: format!("MCP tool call {:?}:{} timed out", req.server, req.tool),
@@ -620,8 +915,22 @@ impl McpBus {
                     .circuit
                     .effective_peripheral_state(entry.client.state());
                 if next != prev {
+                    self.emit_telemetry(McpTelemetryEvent::CircuitTransition {
+                        server_id: req.server.clone(),
+                        from_state: prev,
+                        to_state: next,
+                    });
                     self.sync_state(&entry).await;
                 }
+                self.emit_telemetry(McpTelemetryEvent::CallCompleted {
+                    server_id: req.server.clone(),
+                    tool: req.tool.clone(),
+                    call_id,
+                    latency_ms: 0,
+                    wait_ms: rate_limit_wait_ms,
+                    status: "ERROR",
+                    context: ctx,
+                });
                 BusCallOutcome::InfrastructureFault {
                     error_code: "ERR_MCP_TRANSPORT_BROKEN",
                     message: other.to_string(),

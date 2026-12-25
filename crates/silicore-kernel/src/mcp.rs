@@ -7,14 +7,15 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use silicore_mcp::{
-    McpBus, McpBusConfig, McpConfigError, McpServerConfig, McpToolDefinition, McpTransport,
-    McpTransportClient, PeripheralEvent, PeripheralEventHook, PeripheralSnapshot, PeripheralState,
-    RedisTokenBucketLimiter, SsePeripheralSupervisor, StdioPeripheralSupervisor,
-    validate_bus_config,
+    McpBus, McpBusConfig, McpConfigError, McpServerConfig, McpTelemetryEvent, McpTelemetrySink,
+    McpToolDefinition, McpTransport, McpTransportClient, PeripheralEvent, PeripheralEventHook,
+    PeripheralSnapshot, PeripheralState, RedisTokenBucketLimiter, SsePeripheralSupervisor,
+    StdioPeripheralSupervisor, validate_bus_config,
 };
 use silicore_mem::{mcp_server_state, mcp_server_tools};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::telemetry::{
     EventCategory, EventType, Severity, TelemetryDraft, TelemetryEmitter, new_span_id,
@@ -80,12 +81,17 @@ impl McpRegistry {
         }
     }
 
-    /// Attaches a [`TelemetryEmitter`] so peripheral and circuit state changes emit
-    /// `MCP_CIRCUIT_TRANSITION` events.
+    /// Attaches a [`TelemetryEmitter`] so peripheral, circuit, call, and security events
+    /// flow into the kernel Redis Streams telemetry pipeline.
     pub fn attach_telemetry(&self, telemetry: TelemetryEmitter) {
         if let Ok(mut guard) = self.inner.telemetry.write() {
-            *guard = Some(telemetry);
+            *guard = Some(telemetry.clone());
         }
+        let sink = Arc::new(KernelMcpTelemetrySink {
+            telemetry,
+            last_states: Arc::clone(&self.inner.last_states),
+        });
+        self.inner.bus.set_telemetry_sink(sink);
     }
 
     /// Loads and starts peripherals configured by `SILICORE_MCP_CONFIG` (optional).
@@ -273,6 +279,205 @@ pub fn load_manifest_from_path(path: &str) -> Result<McpBusConfig, String> {
         .map_err(|e| format!("failed to parse MCP config JSON in {path:?}: {e}"))?;
     validate_bus_config(&cfg).map_err(|e| format!("invalid MCP config in {path:?}: {e}"))?;
     Ok(cfg)
+}
+
+struct KernelMcpTelemetrySink {
+    telemetry: TelemetryEmitter,
+    last_states: Arc<DashMap<String, PeripheralState>>,
+}
+
+impl McpTelemetrySink for KernelMcpTelemetrySink {
+    fn emit(&self, event: McpTelemetryEvent) {
+        match event {
+            McpTelemetryEvent::CallStarted {
+                server_id,
+                tool,
+                call_id,
+                context,
+            } => {
+                let job_id = context
+                    .job_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                self.telemetry.emit(TelemetryDraft::new(
+                    trace_id,
+                    new_span_id(),
+                    context.parent_span_id,
+                    job_id,
+                    context.task_id,
+                    None,
+                    EventCategory::McpBus,
+                    EventType::McpCallStarted,
+                    Severity::Info,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "tool": sanitize_ident(&tool),
+                        "call_id": if call_id.is_empty() { "unknown" } else { call_id.as_str() },
+                    }),
+                ));
+            }
+            McpTelemetryEvent::CallCompleted {
+                server_id,
+                tool,
+                call_id,
+                latency_ms,
+                wait_ms,
+                status,
+                context,
+            } => {
+                let job_id = context
+                    .job_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                let severity = match status {
+                    "OK" => Severity::Info,
+                    "TIMEOUT" => Severity::Error,
+                    _ => Severity::Warn,
+                };
+                self.telemetry.emit(TelemetryDraft::new(
+                    trace_id,
+                    new_span_id(),
+                    context.parent_span_id,
+                    job_id,
+                    context.task_id,
+                    None,
+                    EventCategory::McpBus,
+                    EventType::McpCallCompleted,
+                    severity,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "tool": sanitize_ident(&tool),
+                        "call_id": if call_id.is_empty() { "unknown" } else { call_id.as_str() },
+                        "latency_ms": latency_ms,
+                        "wait_ms": wait_ms,
+                        "status": status,
+                        "spill_key": null,
+                    }),
+                ));
+            }
+            McpTelemetryEvent::RateLimited {
+                server_id,
+                tool,
+                call_id,
+                wait_ms,
+                context,
+            } => {
+                let job_id = context
+                    .job_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                self.telemetry.emit(TelemetryDraft::new(
+                    trace_id,
+                    new_span_id(),
+                    context.parent_span_id,
+                    job_id,
+                    context.task_id,
+                    None,
+                    EventCategory::McpBus,
+                    EventType::McpRateLimited,
+                    Severity::Warn,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "tool": sanitize_ident(&tool),
+                        "call_id": if call_id.is_empty() { "unknown" } else { call_id.as_str() },
+                        "wait_ms": wait_ms,
+                    }),
+                ));
+            }
+            McpTelemetryEvent::CircuitTransition {
+                server_id,
+                from_state,
+                to_state,
+            } => {
+                let prev = self.last_states.insert(server_id.clone(), to_state);
+                if prev == Some(to_state) {
+                    return;
+                }
+                let severity = match to_state {
+                    PeripheralState::Degraded
+                    | PeripheralState::CircuitOpen
+                    | PeripheralState::Backoff
+                    | PeripheralState::Disconnected => Severity::Warn,
+                    _ => Severity::Info,
+                };
+                self.telemetry.emit(TelemetryDraft::new(
+                    new_trace_id(),
+                    new_span_id(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    EventCategory::McpBus,
+                    EventType::McpCircuitTransition,
+                    severity,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "from_circuit_state": prev.unwrap_or(from_state).as_str(),
+                        "circuit_state": to_state.as_str(),
+                    }),
+                ));
+            }
+            McpTelemetryEvent::PermissionDenied {
+                server_id,
+                tool,
+                violation_code,
+                context,
+            } => {
+                let job_id = context
+                    .job_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                self.telemetry.emit(TelemetryDraft::new(
+                    trace_id,
+                    new_span_id(),
+                    context.parent_span_id,
+                    job_id,
+                    context.task_id,
+                    None,
+                    EventCategory::Security,
+                    EventType::McpPermissionDenied,
+                    Severity::Warn,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "tool": sanitize_ident(&tool),
+                        "violation_code": violation_code,
+                    }),
+                ));
+            }
+            McpTelemetryEvent::SchemaRejected {
+                server_id,
+                tool,
+                violation_code,
+                context,
+            } => {
+                let job_id = context
+                    .job_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                self.telemetry.emit(TelemetryDraft::new(
+                    trace_id,
+                    new_span_id(),
+                    context.parent_span_id,
+                    job_id,
+                    context.task_id,
+                    None,
+                    EventCategory::Security,
+                    EventType::McpSchemaRejected,
+                    Severity::Warn,
+                    json!({
+                        "server_id": sanitize_ident(&server_id),
+                        "tool": sanitize_ident(&tool),
+                        "violation_code": violation_code,
+                    }),
+                ));
+            }
+        }
+    }
 }
 
 fn build_redis_hook(

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
@@ -166,7 +166,8 @@ pub fn spawn_background_tasks(
         tokio::spawn(run_dispatch_loop(state.clone(), shutdown.clone())),
         tokio::spawn(run_reaper_loop(state.clone(), shutdown.clone())),
         tokio::spawn(run_sweeper_loop(state.clone(), shutdown.clone())),
-        tokio::spawn(run_io_timeout_sweeper_loop(state, shutdown)),
+        tokio::spawn(run_io_timeout_sweeper_loop(state.clone(), shutdown.clone())),
+        tokio::spawn(crate::archiver::run_archiver_loop(state, shutdown)),
     ]
 }
 
@@ -391,7 +392,9 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 prev_attempt + 1
             };
 
+            let dispatch_start = Instant::now();
             let mcp_cfg = state.mcp.config_snapshot().await;
+            let l1_start = Instant::now();
             let report = match assemble_l1_frame_with_report(
                 &mut redis,
                 &state.pg,
@@ -406,6 +409,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
             {
                 Ok(report) => report,
                 Err(err) => {
+                    state.metrics.record_l1_assemble(l1_start.elapsed());
                     warn!(%job_id, %task_id, error = %err, "L1 assembly failed; failing task");
                     cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
                     handle_task_failure(
@@ -421,7 +425,16 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                     continue;
                 }
             };
+            let l1_elapsed = l1_start.elapsed();
+            state.metrics.record_l1_assemble(l1_elapsed);
+            state.metrics.record_l3_reads(report.l3_read_count as u64);
+            state
+                .metrics
+                .record_ram_page_ins(report.paged_in_keys.len() as u64);
             let frame = report.frame;
+
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+            let task_span_id = state.telemetry.begin_task_span(job_id, &task_id);
 
             let read_versions_json =
                 serde_json::to_string(&frame.read_versions).map_err(|e| e.to_string())?;
@@ -440,6 +453,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                         ("resuming", "0".to_owned()),
                         ("worker_id", worker_id.to_string()),
                         ("started_at_ms", started_at_ms.to_string()),
+                        ("task_span_id", task_span_id.clone()),
                         ("read_versions_json", read_versions_json),
                         ("expected_write_versions_json", expected_write_versions_json),
                     ],
@@ -454,8 +468,8 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
 
-            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
-            let task_span_id = state.telemetry.begin_task_span(job_id, &task_id);
+            let dispatch_only = dispatch_start.elapsed().saturating_sub(l1_elapsed);
+            state.metrics.record_dispatch_overhead(dispatch_only);
             for paged in &report.paged_in_keys {
                 state.telemetry.emit(TelemetryDraft::new(
                     trace_id.clone(),
@@ -842,6 +856,21 @@ pub async fn sweep_suspended_io_timeouts_once(state: &AppState) -> Result<usize,
         if !claimed {
             continue;
         }
+
+        let suspended_at_ms: u64 = redis
+            .hget::<_, _, Option<String>>(
+                silicore_mem::continuation_frame(job_id, &task_id),
+                "suspended_at_ms",
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(now);
+        state.metrics.dec_suspended_io_active();
+        state
+            .metrics
+            .record_suspended_io_duration_ms(now.saturating_sub(suspended_at_ms));
 
         let attempt: u32 = redis
             .hget::<_, _, Option<String>>(task_state(job_id, &task_id), "attempt")
@@ -1235,6 +1264,8 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.0)
         .max(0.0);
+    let wall_time_ms = now_ms().saturating_sub(created_at_ms);
+    state.metrics.record_job_wall_time_ms(wall_time_ms);
     state.telemetry.emit(TelemetryDraft::new(
         trace_id,
         root_span_id,
@@ -1249,7 +1280,7 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
             "node_count": node_count,
             "tokens_used": tokens_used,
             "cost_usd": cost_usd,
-            "wall_time_ms": now_ms().saturating_sub(created_at_ms),
+            "wall_time_ms": wall_time_ms,
             "abort_reason": reason,
         }),
     ));
@@ -1334,6 +1365,8 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
     } else {
         (EventType::JobCompleted, Severity::Info)
     };
+    let wall_time_ms = now_ms().saturating_sub(created_at_ms);
+    state.metrics.record_job_wall_time_ms(wall_time_ms);
     state.telemetry.emit(TelemetryDraft::new(
         trace_id,
         root_span_id,
@@ -1348,7 +1381,7 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
             "node_count": node_count,
             "tokens_used": tokens_used,
             "cost_usd": cost_usd,
-            "wall_time_ms": now_ms().saturating_sub(created_at_ms),
+            "wall_time_ms": wall_time_ms,
             "abort_reason": null,
         }),
     ));

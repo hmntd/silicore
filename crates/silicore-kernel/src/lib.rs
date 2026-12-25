@@ -1,10 +1,13 @@
+pub mod archiver;
 pub mod io_barrier;
 pub mod llm_adapter;
 pub mod mcp;
+pub mod metrics;
 pub mod planner;
 pub mod scheduler;
 pub mod state;
 pub mod telemetry;
+pub mod telemetry_http;
 pub mod worker;
 
 use std::collections::{BTreeMap, HashSet};
@@ -103,15 +106,15 @@ struct JobStatusResponse {
     artifacts: Vec<ArtifactSummary>,
 }
 
-#[derive(Debug, Serialize)]
-struct CoreSummary {
-    worker_id: Uuid,
-    model_id: String,
-    provider: String,
-    active_threads: u16,
-    max_concurrent_threads: u16,
-    drain_mode: bool,
-    avg_ttft_ms: u64,
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreSummary {
+    pub worker_id: Uuid,
+    pub model_id: String,
+    pub provider: String,
+    pub active_threads: u16,
+    pub max_concurrent_threads: u16,
+    pub drain_mode: bool,
+    pub avg_ttft_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,15 +520,13 @@ async fn delete_core_handler(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn list_cores_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let mut redis = state.redis.clone();
+pub(crate) async fn load_grouped_cores(
+    redis: &mut redis::aio::ConnectionManager,
+) -> Result<BTreeMap<String, Vec<CoreSummary>>, redis::RedisError> {
     let mut grouped: BTreeMap<String, Vec<CoreSummary>> = BTreeMap::new();
 
     for cap in CapabilityClass::ALL {
-        let members: Vec<String> = match redis.smembers(core_pool(cap)).await {
-            Ok(m) => m,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+        let members: Vec<String> = redis.smembers(core_pool(cap)).await?;
         let mut summaries = Vec::new();
         for member in members {
             let Ok(worker_id) = Uuid::parse_str(&member) else {
@@ -563,7 +564,15 @@ async fn list_cores_handler(State(state): State<AppState>) -> impl IntoResponse 
         grouped.insert(cap.as_str().to_owned(), summaries);
     }
 
-    (StatusCode::OK, Json(grouped)).into_response()
+    Ok(grouped)
+}
+
+async fn list_cores_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut redis = state.redis.clone();
+    match load_grouped_cores(&mut redis).await {
+        Ok(grouped) => (StatusCode::OK, Json(grouped)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn next_task_handler(
@@ -961,6 +970,12 @@ async fn submit_task_result_handler(
     state.dispatch_notify.notify_waiters();
 
     // Gate 1: Accounting & Budget Gate.
+    state
+        .metrics
+        .record_prompt_tokens(result.usage.prompt_tokens, result.usage.cached_tokens);
+    state
+        .metrics
+        .record_core_task_latency_ms(result.usage.latency_ms);
     let turn_tokens = result
         .usage
         .prompt_tokens
@@ -1285,6 +1300,7 @@ async fn submit_task_result_handler(
                 }),
             ));
 
+            state.metrics.inc_suspended_io_active();
             io_barrier::spawn_fanout(
                 state.clone(),
                 result.job_id,
@@ -1368,7 +1384,8 @@ async fn submit_task_result_handler(
                     serde_json::Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                match cas_commit_artifact(
+                let cas_start = std::time::Instant::now();
+                let cas_res = cas_commit_artifact(
                     &mut redis,
                     &state.pg,
                     result.job_id,
@@ -1378,8 +1395,12 @@ async fn submit_task_result_handler(
                     ts,
                     &raw_payload,
                 )
-                .await
-                {
+                .await;
+                let is_conflict = matches!(cas_res, Ok(CasCommitOutcome::Conflict { .. }));
+                state
+                    .metrics
+                    .record_cas_commit(cas_start.elapsed(), is_conflict);
+                match cas_res {
                     Ok(CasCommitOutcome::Committed { version }) => {
                         let (trace_id, _, _, _) = state.telemetry.job_trace(result.job_id);
                         let parent_span_id = state
@@ -1679,8 +1700,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/cores/{worker_id}/next", get(next_task_handler))
         .route("/v1/jobs", post(submit_job_handler))
         .route("/v1/jobs/{job_id}", get(get_job_handler))
+        .route(
+            "/v1/jobs/{job_id}/events",
+            get(telemetry_http::get_job_events_handler),
+        )
         .route("/v1/tasks/result", post(submit_task_result_handler))
         .route("/v1/mcp/servers", get(list_mcp_servers_handler))
         .route("/v1/mcp/reload", post(reload_mcp_handler))
+        .route(
+            "/v1/telemetry/stream",
+            get(telemetry_http::telemetry_stream_handler),
+        )
+        .route("/metrics", get(telemetry_http::prometheus_metrics_handler))
         .with_state(state)
 }

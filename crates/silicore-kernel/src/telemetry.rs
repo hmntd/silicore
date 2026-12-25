@@ -7,14 +7,18 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use silicore_mem::{TELEMETRY_GLOBAL_STREAM, TELEMETRY_SEQ_KEY, job_events};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::metrics::KernelMetrics;
 use crate::state::now_ms;
 
 /// Bounded in-memory queue capacity for non-blocking hot-path telemetry emission.
 pub const TELEMETRY_CHANNEL_CAPACITY: usize = 4096;
+
+/// Bounded in-memory broadcast channel capacity for low-latency SSE fan-out.
+pub const TELEMETRY_BROADCAST_CAPACITY: usize = 2048;
 
 /// Approximate maximum length of the global Redis Streams firehose (`RFC-004 §2.2`).
 pub const TELEMETRY_GLOBAL_MAXLEN: usize = 10_000;
@@ -353,12 +357,13 @@ pub fn redact_payload(value: &mut Value) {
     }
 }
 
-/// Non-blocking kernel telemetry emitter backed by a bounded MPSC channel and a single
-/// background Redis Streams writer task (`RFC-004 §2.1–2.2`).
+/// Non-blocking kernel telemetry emitter backed by a bounded MPSC channel, a single
+/// background Redis Streams writer task, and a broadcast channel for SSE fan-out (`RFC-004 §2.1–2.2`).
 #[derive(Clone)]
 pub struct TelemetryEmitter {
     tx: mpsc::Sender<TelemetryCommand>,
-    dropped_total: Arc<AtomicU64>,
+    broadcast_tx: broadcast::Sender<KernelTelemetryEvent>,
+    metrics: Arc<KernelMetrics>,
     capture_content: bool,
     job_traces: Arc<DashMap<Uuid, JobTraceContext>>,
     task_spans: Arc<DashMap<(Uuid, String), String>>,
@@ -367,17 +372,19 @@ pub struct TelemetryEmitter {
 impl TelemetryEmitter {
     /// Creates a `TelemetryEmitter` and spawns its background Redis Streams writer loop
     /// when called within a Tokio runtime.
-    pub fn spawn(redis: ConnectionManager) -> Self {
+    pub fn spawn(redis: ConnectionManager, metrics: Arc<KernelMetrics>) -> Self {
         let (tx, rx) = mpsc::channel(TELEMETRY_CHANNEL_CAPACITY);
+        let (broadcast_tx, _) = broadcast::channel(TELEMETRY_BROADCAST_CAPACITY);
         let emitter = Self {
             tx,
-            dropped_total: Arc::new(AtomicU64::new(0)),
+            broadcast_tx: broadcast_tx.clone(),
+            metrics,
             capture_content: capture_content_enabled(),
             job_traces: Arc::new(DashMap::new()),
             task_spans: Arc::new(DashMap::new()),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(run_writer_loop(redis, rx));
+            handle.spawn(run_writer_loop(redis, rx, broadcast_tx));
         }
         emitter
     }
@@ -385,9 +392,11 @@ impl TelemetryEmitter {
     /// Creates an emitter with a caller-owned receiver for deterministic backpressure unit tests.
     pub fn with_capacity_for_test(capacity: usize) -> (Self, mpsc::Receiver<TelemetryCommand>) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
+        let (broadcast_tx, _) = broadcast::channel(TELEMETRY_BROADCAST_CAPACITY);
         let emitter = Self {
             tx,
-            dropped_total: Arc::new(AtomicU64::new(0)),
+            broadcast_tx,
+            metrics: Arc::new(KernelMetrics::new()),
             capture_content: false,
             job_traces: Arc::new(DashMap::new()),
             task_spans: Arc::new(DashMap::new()),
@@ -395,19 +404,25 @@ impl TelemetryEmitter {
         (emitter, rx)
     }
 
+    /// Subscribes to finalized telemetry events broadcast immediately after Redis flush.
+    pub fn subscribe(&self) -> broadcast::Receiver<KernelTelemetryEvent> {
+        self.broadcast_tx.subscribe()
+    }
+
     /// Enqueues a telemetry event without ever blocking the caller.
     ///
     /// Sensitive keys are stripped prior to enqueueing. If the bounded channel is full or closed,
-    /// `dropped_total` is incremented and the call returns immediately.
+    /// `metrics.telemetry_dropped_total` is incremented and the call returns immediately.
     pub fn emit(&self, mut draft: TelemetryDraft) {
         redact_payload(&mut draft.payload);
         if self.tx.try_send(TelemetryCommand::Event(draft)).is_err() {
-            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics.record_telemetry_dropped();
+            warn!("telemetry channel full or closed; dropping event");
         }
     }
 
     pub fn dropped_total(&self) -> u64 {
-        self.dropped_total.load(Ordering::Relaxed)
+        self.metrics.telemetry_dropped_total()
     }
 
     pub fn capture_content(&self) -> bool {
@@ -498,7 +513,11 @@ impl TelemetryEmitter {
     }
 }
 
-async fn run_writer_loop(mut redis: ConnectionManager, mut rx: mpsc::Receiver<TelemetryCommand>) {
+async fn run_writer_loop(
+    mut redis: ConnectionManager,
+    mut rx: mpsc::Receiver<TelemetryCommand>,
+    broadcast_tx: broadcast::Sender<KernelTelemetryEvent>,
+) {
     let mut batch: Vec<TelemetryDraft> = Vec::with_capacity(MAX_BATCH_SIZE);
     let mut flush_acks: Vec<oneshot::Sender<()>> = Vec::new();
     let mut shutdown_acks: Vec<oneshot::Sender<()>> = Vec::new();
@@ -534,7 +553,7 @@ async fn run_writer_loop(mut redis: ConnectionManager, mut rx: mpsc::Receiver<Te
         if should_shutdown {
             loop {
                 if !batch.is_empty() {
-                    flush_batch(&mut redis, &mut batch).await;
+                    flush_batch(&mut redis, &mut batch, &broadcast_tx).await;
                 }
                 let mut drained_any = false;
                 while batch.len() < MAX_BATCH_SIZE {
@@ -553,7 +572,7 @@ async fn run_writer_loop(mut redis: ConnectionManager, mut rx: mpsc::Receiver<Te
                 }
             }
         } else if !batch.is_empty() {
-            flush_batch(&mut redis, &mut batch).await;
+            flush_batch(&mut redis, &mut batch, &broadcast_tx).await;
         }
 
         for ack in flush_acks.drain(..) {
@@ -568,7 +587,11 @@ async fn run_writer_loop(mut redis: ConnectionManager, mut rx: mpsc::Receiver<Te
     }
 }
 
-async fn flush_batch(redis: &mut ConnectionManager, batch: &mut Vec<TelemetryDraft>) {
+async fn flush_batch(
+    redis: &mut ConnectionManager,
+    batch: &mut Vec<TelemetryDraft>,
+    broadcast_tx: &broadcast::Sender<KernelTelemetryEvent>,
+) {
     let count = batch.len();
     if count == 0 {
         return;
@@ -590,6 +613,7 @@ async fn flush_batch(redis: &mut ConnectionManager, batch: &mut Vec<TelemetryDra
 
     let start_seq = (end_seq.max(count as i64) as u64) - (count as u64) + 1;
     let mut pipe = redis::pipe();
+    let mut finalized = Vec::with_capacity(count);
 
     for (idx, draft) in batch.drain(..).enumerate() {
         let seq_id = start_seq + (idx as u64);
@@ -660,9 +684,16 @@ async fn flush_batch(redis: &mut ConnectionManager, batch: &mut Vec<TelemetryDra
                     .arg(TELEMETRY_JOB_EVENTS_TTL_SECS);
             }
         }
+
+        finalized.push(event);
     }
 
     if let Err(err) = pipe.query_async::<()>(redis).await {
         warn!(error = %err, "failed to flush telemetry batch to Redis Streams");
+        return;
+    }
+
+    for event in finalized {
+        let _ = broadcast_tx.send(event);
     }
 }

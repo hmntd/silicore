@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 
 use crate::io_barrier::IoBarrierManager;
 use crate::mcp::McpRegistry;
+use crate::metrics::KernelMetrics;
 use crate::telemetry::TelemetryEmitter;
 
 /// Runtime timing configuration for the kernel scheduler daemon.
@@ -40,6 +41,7 @@ pub struct AppState {
     pub mcp: McpRegistry,
     pub mcp_bus: McpBus,
     pub io_barrier: IoBarrierManager,
+    pub metrics: Arc<KernelMetrics>,
     pub telemetry: TelemetryEmitter,
     pub dispatch_notify: Arc<Notify>,
     pub inbox_notify: Arc<Notify>,
@@ -59,7 +61,8 @@ impl AppState {
         mcp: McpRegistry,
     ) -> Self {
         let mcp_bus = mcp.bus();
-        let telemetry = TelemetryEmitter::spawn(redis.clone());
+        let metrics = Arc::new(KernelMetrics::new());
+        let telemetry = TelemetryEmitter::spawn(redis.clone(), Arc::clone(&metrics));
         mcp.attach_telemetry(telemetry.clone());
         Self {
             redis,
@@ -67,6 +70,7 @@ impl AppState {
             mcp,
             mcp_bus,
             io_barrier: IoBarrierManager::new(),
+            metrics,
             telemetry,
             dispatch_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),

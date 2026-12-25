@@ -172,6 +172,7 @@ pub struct L1AssemblyReport {
     pub total_tokens: usize,
     pub truncated_tokens: usize,
     pub paged_in_keys: Vec<RamPageInMetric>,
+    pub l3_read_count: usize,
 }
 
 /// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`, returning token and
@@ -259,6 +260,7 @@ pub fn assemble_l1_from_resolved_with_report(
         total_tokens: static_tokens.saturating_add(slice_tokens),
         truncated_tokens,
         paged_in_keys: Vec::new(),
+        l3_read_count: 0,
     })
 }
 

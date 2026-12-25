@@ -350,6 +350,7 @@ pub async fn assemble_l1_frame_with_report(
 
     let mut resolved_reads = BTreeMap::new();
     let mut paged_in_keys = Vec::new();
+    let mut l3_read_count = 0usize;
 
     for slice_ref in &task.memory_reads {
         let key = l3_artifact(job_id, &slice_ref.key);
@@ -387,6 +388,7 @@ pub async fn assemble_l1_frame_with_report(
             });
             paged
         } else {
+            l3_read_count += 1;
             meta.get("payload").cloned().unwrap_or_default()
         };
 
@@ -431,6 +433,7 @@ pub async fn assemble_l1_frame_with_report(
         continuation,
     )?;
     report.paged_in_keys = paged_in_keys;
+    report.l3_read_count = l3_read_count;
     Ok(report)
 }
 

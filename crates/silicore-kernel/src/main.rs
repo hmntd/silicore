@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(16)
         .connect(&database_url)
         .await?;
+    silicore_kernel::archiver::ensure_telemetry_schema(&pg).await?;
 
     let mcp = McpRegistry::from_env(redis.clone()).await?;
     let state = AppState::with_mcp(redis, pg, KernelConfig::default(), mcp);

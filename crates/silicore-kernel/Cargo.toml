@@ -23,6 +23,7 @@ path = "src/bin/silicore-plan.rs"
 [dependencies]
 axum.workspace = true
 dashmap.workspace = true
+futures-util.workspace = true
 jsonschema.workspace = true
 redis.workspace = true
 reqwest.workspace = true
@@ -41,7 +42,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-futures-util.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 
