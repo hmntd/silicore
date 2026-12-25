@@ -115,7 +115,7 @@ flowchart TD
 Start the local Redis and PostgreSQL (`pgvector`) backing stores, run the kernel daemon, and execute the end-to-end diamond DAG smoke test:
 
 ```bash
-# 1. Start Redis 7.4 and PostgreSQL 17 (with pgvector + schema init)
+# 1. Start Redis 7.4, PostgreSQL 17 (with pgvector + schema init), and the web UI (http://localhost:5173)
 docker compose up -d
 
 # 2. Run the deterministic scheduler daemon (reads REDIS_URL / DATABASE_URL / SILICORE_BIND_ADDR)
@@ -154,7 +154,9 @@ cargo run --bin silicore-plan -- \
 
 ### Observability UI (`web/`)
 
-A real-time Vue 3 + TypeScript + PrimeVue 5 "Task Manager" UI connects to `GET /v1/telemetry/stream`, `GET /metrics`, `GET /v1/jobs`, and `GET /v1/cores`:
+`docker compose up -d` builds and serves the Vue 3 + TypeScript + PrimeVue 5 "Task Manager" UI automatically at `http://localhost:5173` (override with `SILICORE_WEB_PORT` / `VITE_KERNEL_URL`). It connects to `GET /v1/telemetry/stream`, `GET /metrics`, `GET /v1/jobs`, and `GET /v1/cores`.
+
+For hot-reload frontend development:
 
 ```bash
 cd web
