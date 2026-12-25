@@ -239,6 +239,18 @@ impl SseShared {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, McpTransportError> {
+        self.send_jsonrpc_request_with_traceparent(session, method, params, timeout, None)
+            .await
+    }
+
+    async fn send_jsonrpc_request_with_traceparent(
+        &self,
+        session: &ActiveSseSession,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        traceparent: Option<&str>,
+    ) -> Result<Value, McpTransportError> {
         let deadline = Instant::now() + timeout;
         let id = self.next_request_id();
         let req = JsonRpcRequest::new(id, method, params);
@@ -255,16 +267,16 @@ impl SseShared {
             return Err(McpTransportError::Timeout);
         }
 
-        let post_res = tokio::time::timeout(
-            remaining,
-            session
-                .client
-                .post(session.post_url.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .body(body)
-                .send(),
-        )
-        .await;
+        let mut req_builder = session
+            .client
+            .post(session.post_url.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(tp) = traceparent {
+            req_builder = req_builder.header("traceparent", tp);
+        }
+
+        let post_res = tokio::time::timeout(remaining, req_builder.send()).await;
 
         let response = match post_res {
             Err(_) => {
@@ -515,6 +527,17 @@ impl McpTransportClient for SsePeripheralSupervisor {
         arguments: Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, McpTransportError> {
+        self.call_tool_with_traceparent(tool, arguments, timeout, None)
+            .await
+    }
+
+    async fn call_tool_with_traceparent(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+        traceparent: Option<&str>,
+    ) -> Result<McpCallOutput, McpTransportError> {
         if self.state() != PeripheralState::Ready {
             return Err(McpTransportError::transport_broken(
                 "ERR_MCP_TRANSPORT_BROKEN",
@@ -529,13 +552,22 @@ impl McpTransportClient for SsePeripheralSupervisor {
         };
 
         let start = Instant::now();
-        let params = json!({
+        let mut params = json!({
             "name": tool,
             "arguments": arguments,
         });
+        if let Some(tp) = traceparent {
+            params["_meta"] = json!({ "traceparent": tp });
+        }
         let result = self
             .shared
-            .send_jsonrpc_request(&session, "tools/call", Some(params), timeout)
+            .send_jsonrpc_request_with_traceparent(
+                &session,
+                "tools/call",
+                Some(params),
+                timeout,
+                traceparent,
+            )
             .await?;
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(extract_mcp_call_output(result, latency_ms))

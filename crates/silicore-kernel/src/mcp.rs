@@ -300,9 +300,10 @@ impl McpTelemetrySink for KernelMcpTelemetrySink {
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok());
                 let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                let span_id = context.span_id.unwrap_or_else(new_span_id);
                 self.telemetry.emit(TelemetryDraft::new(
                     trace_id,
-                    new_span_id(),
+                    span_id,
                     context.parent_span_id,
                     job_id,
                     context.task_id,
@@ -331,6 +332,7 @@ impl McpTelemetrySink for KernelMcpTelemetrySink {
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok());
                 let trace_id = context.trace_id.unwrap_or_else(new_trace_id);
+                let span_id = context.span_id.unwrap_or_else(new_span_id);
                 let severity = match status {
                     "OK" => Severity::Info,
                     "TIMEOUT" => Severity::Error,
@@ -338,7 +340,7 @@ impl McpTelemetrySink for KernelMcpTelemetrySink {
                 };
                 self.telemetry.emit(TelemetryDraft::new(
                     trace_id,
-                    new_span_id(),
+                    span_id,
                     context.parent_span_id,
                     job_id,
                     context.task_id,

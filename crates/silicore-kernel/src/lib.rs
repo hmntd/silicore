@@ -3,6 +3,7 @@ pub mod io_barrier;
 pub mod llm_adapter;
 pub mod mcp;
 pub mod metrics;
+pub mod otel;
 pub mod planner;
 pub mod scheduler;
 pub mod state;
@@ -16,7 +17,8 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -30,6 +32,8 @@ use silicore_mem::{
     job_meta, job_nodes, l3_artifact, load_continuation_state, run_queue, save_continuation_state,
     seed_initial_artifact, task_deps, task_state,
 };
+use sqlx::Row;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 use crate::scheduler::{
@@ -976,6 +980,20 @@ async fn submit_task_result_handler(
     state
         .metrics
         .record_core_task_latency_ms(result.usage.latency_ms);
+    let _: Result<(), redis::RedisError> = redis::pipe()
+        .atomic()
+        .hset_multiple(
+            &tkey,
+            &[
+                ("last_prompt_tokens", result.usage.prompt_tokens.to_string()),
+                (
+                    "last_completion_tokens",
+                    result.usage.completion_tokens.to_string(),
+                ),
+            ],
+        )
+        .query_async(&mut redis)
+        .await;
     let turn_tokens = result
         .usage
         .prompt_tokens
@@ -1678,6 +1696,100 @@ async fn reload_mcp_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ListJobsQuery {
+    #[serde(default = "default_list_jobs_limit")]
+    limit: i64,
+}
+
+fn default_list_jobs_limit() -> i64 {
+    20
+}
+
+#[derive(Debug, Serialize)]
+struct RecentJobSummary {
+    job_id: Uuid,
+    goal: String,
+    status: String,
+    tokens_used: i64,
+    cost_usd: f64,
+    created_at: String,
+    updated_at: String,
+}
+
+async fn list_jobs_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ListJobsQuery>,
+) -> impl IntoResponse {
+    let limit = query.limit.clamp(1, 100);
+    let rows = match sqlx::query(
+        r#"
+        SELECT
+            job_id,
+            goal,
+            status,
+            tokens_used,
+            cost_usd,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+            to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at
+        FROM silicore_jobs
+        ORDER BY created_at DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(&state.pg)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("postgres error: {e}"),
+            );
+        }
+    };
+
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(job_id) = row.try_get::<Uuid, _>("job_id") else {
+            continue;
+        };
+        jobs.push(RecentJobSummary {
+            job_id,
+            goal: row.try_get("goal").unwrap_or_default(),
+            status: row.try_get("status").unwrap_or_default(),
+            tokens_used: row.try_get("tokens_used").unwrap_or(0),
+            cost_usd: row.try_get("cost_usd").unwrap_or(0.0),
+            created_at: row.try_get("created_at").unwrap_or_default(),
+            updated_at: row.try_get("updated_at").unwrap_or_default(),
+        });
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "jobs": jobs }))).into_response()
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let raw = std::env::var("SILICORE_CORS_ORIGIN")
+        .unwrap_or_else(|_| "http://localhost:5173".to_owned());
+    let origins: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    let allow_origin = if origins.is_empty() {
+        AllowOrigin::exact(HeaderValue::from_static("http://localhost:5173"))
+    } else {
+        AllowOrigin::list(origins)
+    };
+    CorsLayer::new()
+        .allow_origin(allow_origin)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([CONTENT_TYPE, HeaderName::from_static("last-event-id")])
+        .expose_headers([CONTENT_TYPE])
+}
+
 /// Builds a stateless router exposing only `/healthz` and `/v1/dags/validate` (for unit tests).
 pub fn build_validation_router() -> Router {
     Router::new()
@@ -1685,7 +1797,7 @@ pub fn build_validation_router() -> Router {
         .route("/v1/dags/validate", post(validate_dag_handler))
 }
 
-/// Builds the full `v0.3.0` kernel HTTP router backed by Redis and PostgreSQL.
+/// Builds the full `v0.4.0` kernel HTTP router backed by Redis and PostgreSQL.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz_live))
@@ -1698,7 +1810,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/cores/{worker_id}", delete(delete_core_handler))
         .route("/v1/cores/{worker_id}/next", get(next_task_handler))
-        .route("/v1/jobs", post(submit_job_handler))
+        .route("/v1/jobs", get(list_jobs_handler).post(submit_job_handler))
         .route("/v1/jobs/{job_id}", get(get_job_handler))
         .route(
             "/v1/jobs/{job_id}/events",
@@ -1712,5 +1824,6 @@ pub fn build_router(state: AppState) -> Router {
             get(telemetry_http::telemetry_stream_handler),
         )
         .route("/metrics", get(telemetry_http::prometheus_metrics_handler))
+        .layer(build_cors_layer())
         .with_state(state)
 }

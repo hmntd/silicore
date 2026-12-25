@@ -94,3 +94,21 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<String, JsonRpcFrameError> 
 pub fn decode_response(line: &str) -> Result<JsonRpcResponse, serde_json::Error> {
     serde_json::from_str(line)
 }
+
+fn is_valid_lower_hex_nonzero(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes().any(|b| b != b'0')
+}
+
+/// Formats a W3C Trace Context `traceparent` header value (`00-{trace_id}-{span_id}-01`)
+/// only when `trace_id` is 32 non-zero lowercase hex chars and `span_id` is 16 non-zero
+/// lowercase hex chars.
+pub fn format_traceparent(trace_id: &str, span_id: &str) -> Option<String> {
+    if is_valid_lower_hex_nonzero(trace_id, 32) && is_valid_lower_hex_nonzero(span_id, 16) {
+        Some(format!("00-{trace_id}-{span_id}-01"))
+    } else {
+        None
+    }
+}

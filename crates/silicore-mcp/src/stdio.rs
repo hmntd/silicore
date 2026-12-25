@@ -313,6 +313,19 @@ impl StdioPeripheralSupervisor {
         arguments: Value,
         timeout: Duration,
     ) -> Result<Value, StdioError> {
+        self.call_tool_with_traceparent(tool, arguments, timeout, None)
+            .await
+    }
+
+    /// Dispatches a JSON-RPC `tools/call` invocation carrying an optional W3C `traceparent`
+    /// inside `params._meta.traceparent`.
+    pub async fn call_tool_with_traceparent(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+        traceparent: Option<&str>,
+    ) -> Result<Value, StdioError> {
         if self.state() != PeripheralState::Ready {
             return Err(StdioError::transport_broken());
         }
@@ -322,10 +335,13 @@ impl StdioPeripheralSupervisor {
             guard.clone().ok_or_else(StdioError::transport_broken)?
         };
 
-        let params = json!({
+        let mut params = json!({
             "name": tool,
             "arguments": arguments,
         });
+        if let Some(tp) = traceparent {
+            params["_meta"] = json!({ "traceparent": tp });
+        }
 
         let id = self.shared.next_request_id();
         let req = JsonRpcRequest::new(id, "tools/call", Some(params));
@@ -409,8 +425,21 @@ impl McpTransportClient for StdioPeripheralSupervisor {
         arguments: Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, McpTransportError> {
+        McpTransportClient::call_tool_with_traceparent(self, tool, arguments, timeout, None).await
+    }
+
+    async fn call_tool_with_traceparent(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+        traceparent: Option<&str>,
+    ) -> Result<McpCallOutput, McpTransportError> {
         let start = Instant::now();
-        match self.call_tool(tool, arguments, timeout).await {
+        match self
+            .call_tool_with_traceparent(tool, arguments, timeout, traceparent)
+            .await
+        {
             Ok(result) => {
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(extract_mcp_call_output(result, latency_ms))

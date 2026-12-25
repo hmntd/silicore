@@ -216,9 +216,11 @@ pub fn spawn_fanout(
                     arguments: Value::Object(tc.arguments.clone()),
                     mcp_permissions: task.mcp_permissions.clone(),
                     remaining_task_timeout: Some(Duration::from_millis(remaining_ms)),
+                    traceparent: silicore_mcp::format_traceparent(&trace_id, &call_span_id),
                 };
                 let ctx = McpCallContext {
                     trace_id: Some(trace_id.clone()),
+                    span_id: Some(call_span_id.clone()),
                     parent_span_id: Some(parent_span_id.clone()),
                     job_id: Some(job_id.to_string()),
                     task_id: Some(task.id.clone()),

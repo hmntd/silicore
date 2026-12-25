@@ -1,0 +1,79 @@
+@import "tailwindcss";
+@import "tailwindcss-primeui";
+@import "primeicons/primeicons.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --slc-canvas: #ffffff;
+  --slc-surface: #f7f7f7;
+  --slc-surface-elevated: #efefef;
+  --slc-border: #e2e2e2;
+  --slc-text: #0a0a0a;
+  --slc-text-muted: #525252;
+  --slc-font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --slc-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+.dark {
+  --slc-canvas: #000000;
+  --slc-surface: #0a0a0a;
+  --slc-surface-elevated: #141414;
+  --slc-border: #1f1f1f;
+  --slc-text: #f5f5f5;
+  --slc-text-muted: #a3a3a3;
+}
+
+html,
+body {
+  background-color: var(--slc-canvas);
+  color: var(--slc-text);
+  font-family: var(--slc-font-sans);
+  min-height: 100vh;
+}
+
+.font-mono-tabular {
+  font-family: var(--slc-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.slc-panel {
+  background-color: var(--slc-surface);
+  border: 1px solid var(--slc-border);
+  border-radius: 0.75rem;
+}
+
+.slc-subpanel {
+  background-color: var(--slc-surface-elevated);
+  border: 1px solid var(--slc-border);
+  border-radius: 0.5rem;
+}
+
+/* Smooth stateful transitions honoring reduced-motion preferences */
+.slc-meter-fill .p-progressbar-value {
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease;
+}
+
+.slc-theme-transition {
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+
+.slc-node-card {
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.slc-node-card:focus-visible {
+  outline: 2px solid #22c55e;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slc-meter-fill .p-progressbar-value,
+  .slc-theme-transition,
+  .slc-node-card,
+  .p-drawer,
+  .p-progressbar-value {
+    transition: none !important;
+    animation: none !important;
+  }
+}

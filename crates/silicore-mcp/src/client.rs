@@ -105,5 +105,15 @@ pub trait McpTransportClient: Send + Sync {
         timeout: Duration,
     ) -> Result<McpCallOutput, McpTransportError>;
 
+    async fn call_tool_with_traceparent(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+        _traceparent: Option<&str>,
+    ) -> Result<McpCallOutput, McpTransportError> {
+        self.call_tool(tool, arguments, timeout).await
+    }
+
     async fn shutdown(&self) -> Result<(), McpTransportError>;
 }

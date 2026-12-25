@@ -35,7 +35,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mcp = McpRegistry::from_env(redis.clone()).await?;
     let state = AppState::with_mcp(redis, pg, KernelConfig::default(), mcp);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let bg_tasks = spawn_background_tasks(state.clone(), shutdown_rx);
+    let mut bg_tasks = spawn_background_tasks(state.clone(), shutdown_rx.clone());
+    if let Some(otel_cfg) = silicore_kernel::otel::OtelConfig::from_env() {
+        info!(
+            endpoint = %otel_cfg.endpoint,
+            protocol = %otel_cfg.protocol,
+            schema_url = %otel_cfg.schema_url,
+            "starting opt-in OpenTelemetry GenAI OTLP exporter"
+        );
+        bg_tasks.push(silicore_kernel::otel::spawn_otel_exporter(
+            state.clone(),
+            otel_cfg,
+            shutdown_rx,
+        ));
+    }
 
     let listener = TcpListener::bind(&bind_addr).await?;
     info!(%bind_addr, version = env!("CARGO_PKG_VERSION"), "silicore-kernel listening");

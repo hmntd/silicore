@@ -165,7 +165,12 @@ fn tool_text_result(text: String, is_error: bool) -> Value {
     })
 }
 
-fn dispatch_tool_call(name: &str, arguments: &Value, oversized_bytes: usize) -> Value {
+fn dispatch_tool_call(
+    name: &str,
+    arguments: &Value,
+    oversized_bytes: usize,
+    received_traceparent: Option<&str>,
+) -> Value {
     match name {
         "echo" => {
             let text = arguments
@@ -173,7 +178,14 @@ fn dispatch_tool_call(name: &str, arguments: &Value, oversized_bytes: usize) -> 
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            tool_text_result(text, false)
+            let mut item = json!({ "type": "text", "text": text });
+            if let Some(tp) = received_traceparent {
+                item["received_traceparent"] = json!(tp);
+            }
+            json!({
+                "content": [item],
+                "isError": false
+            })
         }
         "inspect_env" => {
             let var = arguments.get("var").and_then(Value::as_str).unwrap_or("");
@@ -282,6 +294,11 @@ fn main() {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let received_traceparent = params
+                    .get("_meta")
+                    .and_then(|m| m.get("traceparent"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
 
                 let stdout = Arc::clone(&stdout);
                 let call_counter = Arc::clone(&call_counter);
@@ -305,7 +322,12 @@ fn main() {
                         std::thread::sleep(Duration::from_millis(delay_ms));
                     }
 
-                    let result = dispatch_tool_call(&tool_name, &arguments, args.oversized_bytes);
+                    let result = dispatch_tool_call(
+                        &tool_name,
+                        &arguments,
+                        args.oversized_bytes,
+                        received_traceparent.as_deref(),
+                    );
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,

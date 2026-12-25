@@ -520,6 +520,7 @@ async fn sse_handshake_auth_headers_tool_call_and_redis_cache() {
             arguments: json!({ "text": "hello-sse" }),
             mcp_permissions: vec![format!("{sid}:echo")],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     match out {
@@ -605,6 +606,7 @@ async fn sse_keepalive_survives_pings_and_reconnects_after_silence() {
             arguments: json!({ "text": "during-silence" }),
             mcp_permissions: vec![format!("{sid}:echo")],
             remaining_task_timeout: Some(Duration::from_secs(4)),
+            traceparent: None,
         })
         .await
     });
@@ -658,6 +660,7 @@ async fn sse_keepalive_survives_pings_and_reconnects_after_silence() {
             arguments: json!({ "text": "back-online" }),
             mcp_permissions: vec![format!("{sid}:echo")],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     match recovered {
@@ -715,6 +718,7 @@ async fn default_deny_permissions_and_schema_validation_block_before_peripheral(
             arguments: json!({ "text": "allowed" }),
             mcp_permissions: vec!["mock:*".to_owned()],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     assert!(matches!(ok, BusCallOutcome::Ok { .. }));
@@ -730,6 +734,7 @@ async fn default_deny_permissions_and_schema_validation_block_before_peripheral(
             arguments: json!({ "target": "prod" }),
             mcp_permissions: vec!["mock:*".to_owned()],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     assert!(matches!(
@@ -752,6 +757,7 @@ async fn default_deny_permissions_and_schema_validation_block_before_peripheral(
             arguments: json!({ "target": "staging" }),
             mcp_permissions: vec!["mock:destructive_wipe".to_owned()],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     assert!(matches!(explicit_ok, BusCallOutcome::Ok { .. }));
@@ -767,6 +773,7 @@ async fn default_deny_permissions_and_schema_validation_block_before_peripheral(
             arguments: json!({ "text": 12345 }),
             mcp_permissions: vec!["mock:echo".to_owned()],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     match bad_args {
@@ -827,6 +834,7 @@ async fn tier1_circuit_breaker_trips_rejects_and_recovers_via_half_open() {
                 arguments: json!({ "text": "fail" }),
                 mcp_permissions: vec![format!("{sid}:echo")],
                 remaining_task_timeout: None,
+                traceparent: None,
             })
             .await;
         assert!(matches!(
@@ -863,6 +871,7 @@ async fn tier1_circuit_breaker_trips_rejects_and_recovers_via_half_open() {
             arguments: json!({ "text": "blocked" }),
             mcp_permissions: vec![format!("{sid}:echo")],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     assert!(matches!(
@@ -885,6 +894,7 @@ async fn tier1_circuit_breaker_trips_rejects_and_recovers_via_half_open() {
             arguments: json!({ "text": "probe-ok" }),
             mcp_permissions: vec![format!("{sid}:echo")],
             remaining_task_timeout: None,
+            traceparent: None,
         })
         .await;
     assert!(matches!(probe_res, BusCallOutcome::Ok { .. }));
@@ -981,6 +991,7 @@ async fn tier2_concurrency_semaphore_caps_parallel_calls() {
                 arguments: json!({ "text": format!("c-{i}") }),
                 mcp_permissions: vec![format!("{sid}:echo")],
                 remaining_task_timeout: None,
+                traceparent: None,
             })
             .await
         }));
@@ -1090,6 +1101,7 @@ async fn tier3_redis_lua_token_bucket_throttles_burst() {
                 arguments: json!({ "text": format!("tb-{i}") }),
                 mcp_permissions: vec![format!("{sid}:echo")],
                 remaining_task_timeout: None,
+                traceparent: None,
             })
             .await;
         match out {

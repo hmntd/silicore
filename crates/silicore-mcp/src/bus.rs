@@ -115,6 +115,7 @@ pub struct ToolCallRequest {
     pub arguments: Value,
     pub mcp_permissions: Vec<String>,
     pub remaining_task_timeout: Option<Duration>,
+    pub traceparent: Option<String>,
 }
 
 /// Structured outcome returned by [`McpBus::execute_tool_call`].
@@ -227,6 +228,7 @@ impl BusServerEntry {
 #[derive(Debug, Clone, Default)]
 pub struct McpCallContext {
     pub trace_id: Option<String>,
+    pub span_id: Option<String>,
     pub parent_span_id: Option<String>,
     pub job_id: Option<String>,
     pub task_id: Option<String>,
@@ -798,7 +800,12 @@ impl McpBus {
 
         let call_res = entry
             .client
-            .call_tool(&req.tool, req.arguments, remaining)
+            .call_tool_with_traceparent(
+                &req.tool,
+                req.arguments,
+                remaining,
+                req.traceparent.as_deref(),
+            )
             .await;
 
         match call_res {
