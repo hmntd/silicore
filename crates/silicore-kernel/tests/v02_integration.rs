@@ -1858,8 +1858,8 @@ async fn job_admission_initial_context_contract_enforcement_and_escalation() {
 async fn l1_overflow_and_retry_exhausted_reaper_cascade() {
     // Part A: L1 ContextBudgetExceeded fails node and cascades CANCELLED downstream.
     let h = TestHarness::start(KernelConfig {
-        lease_ttl_ms: 500,
-        reaper_interval_ms: 120,
+        lease_ttl_ms: 1_000,
+        reaper_interval_ms: 150,
         sweeper_interval_ms: 100,
         io_sweeper_interval_ms: 1_000,
         dispatch_poll_ms: 25,

@@ -25,6 +25,66 @@ use crate::worker::ExecutionErrorCode;
 const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
 const MAX_AGE_SPAN_MS: u64 = 10_000_000_000_000; // ~317 years
 
+/// Atomically verifies the selected core's lease and pool membership before committing
+/// task dispatch, preventing TOCTOU races against `reap_dead_cores_once`.
+const DISPATCH_COMMIT_LUA: &str = r#"-- KEYS[1]: core_lease
+-- KEYS[2]: core_pool
+-- KEYS[3]: task_state
+-- KEYS[4]: core_running
+-- KEYS[5]: core_meta
+-- KEYS[6]: core_affinity
+-- KEYS[7]: core_inbox
+-- ARGV[1]: worker_id
+-- ARGV[2]: member ("{job_id}:{task_id}")
+-- ARGV[3]: job_id
+-- ARGV[4]: attempt
+-- ARGV[5]: started_at_ms
+-- ARGV[6]: task_span_id
+-- ARGV[7]: read_versions_json
+-- ARGV[8]: expected_write_versions_json
+-- ARGV[9]: frame_json
+if redis.call("EXISTS", KEYS[1]) ~= 1 or redis.call("SISMEMBER", KEYS[2], ARGV[1]) ~= 1 then
+    return 0
+end
+redis.call("HSET", KEYS[3],
+    "state", "RUNNING",
+    "attempt", ARGV[4],
+    "resuming", "0",
+    "worker_id", ARGV[1],
+    "started_at_ms", ARGV[5],
+    "task_span_id", ARGV[6],
+    "read_versions_json", ARGV[7],
+    "expected_write_versions_json", ARGV[8]
+)
+redis.call("SADD", KEYS[4], ARGV[2])
+redis.call("HINCRBY", KEYS[5], "active_threads", 1)
+redis.call("LPUSH", KEYS[6], ARGV[3])
+redis.call("LTRIM", KEYS[6], 0, 15)
+redis.call("RPUSH", KEYS[7], ARGV[9])
+return 1"#;
+
+/// Atomically verifies lease expiry, captures `core_running` members, removes the worker
+/// from its pool, and deletes its Redis state keys.
+/// Returns `{"0"}` if the core is still alive, or `{"1", ...running_members}` if reaped.
+const REAP_CORE_LUA: &str = r#"-- KEYS[1]: core_lease
+-- KEYS[2]: core_pool
+-- KEYS[3]: core_meta
+-- KEYS[4]: core_affinity
+-- KEYS[5]: core_inbox
+-- KEYS[6]: core_running
+-- ARGV[1]: worker_id
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    return { "0" }
+end
+local running = redis.call("SMEMBERS", KEYS[6])
+redis.call("SREM", KEYS[2], ARGV[1])
+redis.call("DEL", KEYS[3], KEYS[4], KEYS[5], KEYS[6])
+local res = { "1" }
+for _, m in ipairs(running) do
+    table.insert(res, m)
+end
+return res"#;
+
 /// Computes a Redis ZSET score that preserves exact priority order and millisecond FIFO
 /// tie-breaking inside an IEEE-754 `f64` (53-bit significand).
 pub fn runq_score(priority: u8, ready_ts_ms: u64) -> f64 {
@@ -443,30 +503,41 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
             let frame_json = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
             let started_at_ms = now_ms();
 
-            let mut pipe = redis::pipe();
-            pipe.atomic()
-                .hset_multiple(
-                    &tkey,
-                    &[
-                        ("state", TaskState::Running.as_str().to_owned()),
-                        ("attempt", attempt.to_string()),
-                        ("resuming", "0".to_owned()),
-                        ("worker_id", worker_id.to_string()),
-                        ("started_at_ms", started_at_ms.to_string()),
-                        ("task_span_id", task_span_id.clone()),
-                        ("read_versions_json", read_versions_json),
-                        ("expected_write_versions_json", expected_write_versions_json),
-                    ],
-                )
-                .sadd(core_running(worker_id), &member)
-                .hincr(core_meta(worker_id), "active_threads", 1i64)
-                .lpush(core_affinity(worker_id), job_id.to_string())
-                .ltrim(core_affinity(worker_id), 0, 15)
-                .rpush(core_inbox(worker_id), frame_json);
-            let _: () = pipe
-                .query_async(&mut redis)
+            let committed: i64 = redis::Script::new(DISPATCH_COMMIT_LUA)
+                .key(core_lease(worker_id))
+                .key(core_pool(capability))
+                .key(&tkey)
+                .key(core_running(worker_id))
+                .key(core_meta(worker_id))
+                .key(core_affinity(worker_id))
+                .key(core_inbox(worker_id))
+                .arg(worker_id.to_string())
+                .arg(&member)
+                .arg(job_id.to_string())
+                .arg(attempt.to_string())
+                .arg(started_at_ms.to_string())
+                .arg(&task_span_id)
+                .arg(&read_versions_json)
+                .arg(&expected_write_versions_json)
+                .arg(&frame_json)
+                .invoke_async(&mut redis)
                 .await
                 .map_err(|e| e.to_string())?;
+            if committed == 0 {
+                // Selected core's lease expired or it was evicted during L1 assembly: re-enqueue.
+                let _: () = redis
+                    .zadd(&runq_key, &member, runq_score(task_node.priority, now_ms()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                debug!(
+                    %job_id,
+                    %task_id,
+                    %worker_id,
+                    %capability,
+                    "selected core lease expired before dispatch commit; re-enqueued task"
+                );
+                continue;
+            }
 
             let dispatch_only = dispatch_start.elapsed().saturating_sub(l1_elapsed);
             state.metrics.record_dispatch_overhead(dispatch_only);
@@ -553,21 +624,30 @@ pub async fn reap_dead_cores_once(state: &AppState) -> Result<usize, String> {
             let Ok(worker_id) = Uuid::parse_str(&member) else {
                 continue;
             };
-            let has_lease: bool = redis
-                .exists(core_lease(worker_id))
-                .await
-                .map_err(|e| e.to_string())?;
-            if has_lease {
-                continue;
-            }
-
-            info!(%worker_id, %capability, "reaping expired worker core");
-            reaped += 1;
-
             let cmeta: BTreeMap<String, String> = redis
                 .hgetall(core_meta(worker_id))
                 .await
                 .unwrap_or_default();
+
+            let reap_result: Vec<String> = redis::Script::new(REAP_CORE_LUA)
+                .key(core_lease(worker_id))
+                .key(&pool_key)
+                .key(core_meta(worker_id))
+                .key(core_affinity(worker_id))
+                .key(core_inbox(worker_id))
+                .key(core_running(worker_id))
+                .arg(&member)
+                .invoke_async(&mut redis)
+                .await
+                .map_err(|e| e.to_string())?;
+            if reap_result.first().map(String::as_str) != Some("1") {
+                continue;
+            }
+            let running_members = &reap_result[1..];
+
+            info!(%worker_id, %capability, "reaping expired worker core");
+            reaped += 1;
+
             let provider = cmeta
                 .get("provider")
                 .filter(|s| !s.is_empty())
@@ -583,11 +663,6 @@ pub async fn reap_dead_cores_once(state: &AppState) -> Result<usize, String> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1)
                 .max(1);
-
-            let running_members: Vec<String> = redis
-                .smembers(core_running(worker_id))
-                .await
-                .map_err(|e| e.to_string())?;
 
             state.telemetry.emit(TelemetryDraft::new(
                 new_trace_id(),
@@ -609,19 +684,8 @@ pub async fn reap_dead_cores_once(state: &AppState) -> Result<usize, String> {
                 }),
             ));
 
-            let _: () = redis::pipe()
-                .atomic()
-                .srem(&pool_key, &member)
-                .del(core_meta(worker_id))
-                .del(core_affinity(worker_id))
-                .del(core_inbox(worker_id))
-                .del(core_running(worker_id))
-                .query_async(&mut redis)
-                .await
-                .map_err(|e| e.to_string())?;
-
             for task_mem in running_members {
-                let Some((job_id, task_id)) = parse_task_member(&task_mem) else {
+                let Some((job_id, task_id)) = parse_task_member(task_mem) else {
                     continue;
                 };
                 let tkey = task_state(job_id, &task_id);
@@ -1232,6 +1296,8 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
     }
 
     let jmeta: BTreeMap<String, String> = redis.hgetall(job_meta(job_id)).await.unwrap_or_default();
+    sync_job_to_postgres(&mut redis, &state.pg, job_id, "FAILED").await?;
+
     let _: () = redis::pipe()
         .atomic()
         .hset_multiple(
@@ -1242,8 +1308,6 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
         .query_async(&mut redis)
         .await
         .map_err(|e| e.to_string())?;
-
-    sync_job_to_postgres(&mut redis, &state.pg, job_id, "FAILED").await?;
 
     let (trace_id, root_span_id, cached_started, cached_nodes) = state.telemetry.job_trace(job_id);
     let created_at_ms: u64 = jmeta
@@ -1331,6 +1395,8 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
 
     let final_status = if any_failed { "FAILED" } else { "COMPLETED" };
     let jmeta: BTreeMap<String, String> = redis.hgetall(job_meta(job_id)).await.unwrap_or_default();
+    sync_job_to_postgres(&mut redis, &state.pg, job_id, final_status).await?;
+
     let _: () = redis::pipe()
         .atomic()
         .hset(job_meta(job_id), "status", final_status)
@@ -1338,8 +1404,6 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
         .query_async(&mut redis)
         .await
         .map_err(|e| e.to_string())?;
-
-    sync_job_to_postgres(&mut redis, &state.pg, job_id, final_status).await?;
 
     let (trace_id, root_span_id, cached_started, cached_nodes) = state.telemetry.job_trace(job_id);
     let created_at_ms: u64 = jmeta
