@@ -106,6 +106,7 @@ flowchart TD
 | [RFC-004](docs/rfc-004-telemetry-and-benchmarks.md) | Kernel Telemetry Stream, Observability & Benchmark Suite | [telemetry-event.schema.json](schemas/telemetry-event.schema.json) |
 | [v0.2 Criteria](docs/release-criteria-v0.2.md) | Release Acceptance Criteria & Verification Matrix (`AC-1.1`–`AC-7.4`) | — |
 | [v0.3 Criteria](docs/v0.3.0-acceptance-criteria.md) | MCP Bus, `SUSPENDED_IO` & Live Worker Acceptance Criteria (`AC-1`–`AC-8`) | — |
+| [v0.4 Criteria](docs/v0.4.0-acceptance-criteria.md) | Telemetry, Observability UI & Benchmark Acceptance Criteria (`AC-1`–`AC-8`) | — |
 
 ---
 
@@ -151,6 +152,32 @@ cargo run --bin silicore-plan -- \
   --wait
 ```
 
+### Observability UI (`web/`)
+
+A real-time Vue 3 + TypeScript + PrimeVue 5 "Task Manager" UI connects to `GET /v1/telemetry/stream`, `GET /metrics`, `GET /v1/jobs`, and `GET /v1/cores`:
+
+```bash
+cd web
+npm ci
+npm run dev      # Vite dev server at http://localhost:5173
+# Or verify types, tests, and production build:
+npm run type-check && npm test && npm run build
+```
+
+### Running Benchmarks (`silicore-bench`)
+
+`silicore-bench` compares `silicore` (including one-shot planner tokens and latency) against a transparent Manager-LLM baseline across `B1`–`B4` (`RFC-004 §4`):
+
+```bash
+# Deterministic CI regression mode (end-to-end with live kernel, Redis, Postgres & SSE checks)
+./scripts/smoke-test-v0.4.sh
+
+# Direct invocation against a running kernel
+cargo run -p silicore-bench -- --mode deterministic-mock --trials 3 --workloads B1,B2,B3,B4 --assert-thresholds true
+```
+
+See [`benchmarks/README.md`](benchmarks/README.md) for `live-api` commands and [`benchmarks/PUBLISHED_RESULTS.md`](benchmarks/PUBLISHED_RESULTS.md) for the verified scorecard.
+
 ---
 
 ## Roadmap
@@ -158,13 +185,13 @@ cargo run --bin silicore-plan -- \
 - [x] **v0.1 — RFC & Architecture Spec:** Finalize task DAG schema, memory coherence protocol, and scheduler state machine.
 - [x] **v0.2 — Deterministic Scheduler Daemon:** Priority run queue with heterogeneous model routing (fast core + reasoning core) and zero-token dispatch.
 - [x] **v0.3 — Tiered Memory & MCP Bus:** Versioned L3 shared state in Redis, PostgreSQL paging, async MCP peripheral execution (`stdio` + `SSE`) with `SUSPENDED_IO` thread suspension, live OpenAI-compatible workers, and one-shot DAG planner CLI.
-- [ ] **v0.4 — Benchmarks & Live Demo:** Side-by-side latency, token-cost, and concurrency benchmarks against standard Manager-LLM loops, plus a live "Task Manager" observability UI.
+- [x] **v0.4 — Benchmarks & Live Demo:** Non-blocking Redis Streams/SSE telemetry, PostgreSQL archiver, Prometheus `/metrics`, opt-in OpenTelemetry GenAI OTLP export, real-time Vue 3 + PrimeVue "Task Manager" UI, and `silicore-bench` (`B1`–`B4`) head-to-head benchmark suite.
 
 ---
 
 ## Contributing
 
-This project is in active development (`v0.3`). Open an issue to discuss the scheduler protocol, memory coherence design, or MCP bus specification.
+This project is in active development (`v0.4`). Open an issue to discuss the scheduler protocol, memory coherence design, MCP bus specification, or benchmark suite.
 
 ## License
 

@@ -30,6 +30,9 @@ pub struct PlannerConfig {
 pub struct PlannerOutput {
     pub dag: TaskDag,
     pub planner_tokens: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
     pub attempts: u8,
 }
 
@@ -135,7 +138,7 @@ async fn call_planner_llm(
     http: &reqwest::Client,
     cfg: &PlannerConfig,
     messages: &[Value],
-) -> Result<(String, u64), PlannerError> {
+) -> Result<(String, u64, u64, u64), PlannerError> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let body = json!({
         "model": cfg.model_id,
@@ -178,22 +181,30 @@ async fn call_planner_llm(
         .to_owned();
 
     let usage = parsed.get("usage");
-    let tokens = usage
-        .and_then(|u| u.get("total_tokens"))
+    let mut prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            let p = usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let c = usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            p + c
-        });
+        .unwrap_or(0);
+    let completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if prompt_tokens == 0
+        && completion_tokens == 0
+        && let Some(total) = usage
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(Value::as_u64)
+    {
+        prompt_tokens = total;
+    }
+    let cached_tokens = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens);
 
-    Ok((content, tokens))
+    Ok((content, prompt_tokens, cached_tokens, completion_tokens))
 }
 
 /// Compiles a natural-language goal into a validated [`TaskDag`] with at most 1 repair retry.
@@ -240,14 +251,21 @@ pub async fn compile_dag(
         json!({ "role": "user", "content": user_prompt }),
     ];
 
-    let mut total_tokens = 0u64;
-    let (raw_1, tokens_1) = call_planner_llm(http, cfg, &messages).await?;
-    total_tokens += tokens_1;
+    let mut total_prompt = 0u64;
+    let mut total_cached = 0u64;
+    let mut total_completion = 0u64;
+    let (raw_1, p1, cch1, c1) = call_planner_llm(http, cfg, &messages).await?;
+    total_prompt += p1;
+    total_cached += cch1;
+    total_completion += c1;
 
     match validate_dag_json_and_graph(&validator, &raw_1, job_id, &cfg.initial_context) {
         Ok(dag) => Ok(PlannerOutput {
             dag,
-            planner_tokens: total_tokens,
+            planner_tokens: total_prompt + total_completion,
+            prompt_tokens: total_prompt,
+            cached_tokens: total_cached,
+            completion_tokens: total_completion,
             attempts: 1,
         }),
         Err(first_err) => {
@@ -260,13 +278,18 @@ pub async fn compile_dag(
                 ),
             }));
 
-            let (raw_2, tokens_2) = call_planner_llm(http, cfg, &messages).await?;
-            total_tokens += tokens_2;
+            let (raw_2, p2, cch2, c2) = call_planner_llm(http, cfg, &messages).await?;
+            total_prompt += p2;
+            total_cached += cch2;
+            total_completion += c2;
 
             match validate_dag_json_and_graph(&validator, &raw_2, job_id, &cfg.initial_context) {
                 Ok(dag) => Ok(PlannerOutput {
                     dag,
-                    planner_tokens: total_tokens,
+                    planner_tokens: total_prompt + total_completion,
+                    prompt_tokens: total_prompt,
+                    cached_tokens: total_cached,
+                    completion_tokens: total_completion,
                     attempts: 2,
                 }),
                 Err(second_err) => Err(PlannerError::ValidationFailed {

@@ -80,3 +80,37 @@ jobs:
         env:
           SILICORE_SKIP_DOCKER_COMPOSE: "1"
         run: ./scripts/smoke-test-v0.3.sh
+
+      - name: Run v0.4 smoke test
+        env:
+          SILICORE_SKIP_DOCKER_COMPOSE: "1"
+        run: ./scripts/smoke-test-v0.4.sh
+
+  web:
+    name: Frontend (Vue 3 + PrimeVue)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Run Vitest unit & component tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
