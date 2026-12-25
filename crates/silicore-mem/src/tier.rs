@@ -155,9 +155,29 @@ pub enum AssemblyError {
     Storage(String),
 }
 
-/// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`.
+/// Metadata recorded when an artifact is paged in from PostgreSQL RAM during L1 assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamPageInMetric {
+    pub key: String,
+    pub version: u64,
+    pub byte_size: usize,
+    pub token_count: usize,
+}
+
+/// Telemetry-rich output returned by [`assemble_l1_from_resolved_with_report`] and
+/// [`crate::store::assemble_l1_frame_with_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L1AssemblyReport {
+    pub frame: L1Frame,
+    pub total_tokens: usize,
+    pub truncated_tokens: usize,
+    pub paged_in_keys: Vec<RamPageInMetric>,
+}
+
+/// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`, returning token and
+/// truncation telemetry alongside the bounded frame.
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_l1_from_resolved(
+pub fn assemble_l1_from_resolved_with_report(
     job_id: Uuid,
     task: &TaskNode,
     attempt: u32,
@@ -167,7 +187,7 @@ pub fn assemble_l1_from_resolved(
     expected_write_versions: BTreeMap<String, u64>,
     mut allowed_tools: Vec<L1ToolSchema>,
     continuation: Vec<ContinuationTurn>,
-) -> Result<L1Frame, AssemblyError> {
+) -> Result<L1AssemblyReport, AssemblyError> {
     allowed_tools.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
 
     let static_tokens = SYSTEM_HEADER_TOKENS
@@ -188,6 +208,8 @@ pub fn assemble_l1_from_resolved(
     let mut remaining_budget = max_l1 - total_static;
     let mut read_versions = BTreeMap::new();
     let mut slices = Vec::with_capacity(task.memory_reads.len());
+    let mut slice_tokens = 0usize;
+    let mut truncated_tokens = 0usize;
 
     for slice_ref in &task.memory_reads {
         let Some(resolved) = resolved_reads.get(&slice_ref.key) else {
@@ -203,7 +225,7 @@ pub fn assemble_l1_from_resolved(
             break;
         }
 
-        let (bounded_text, _omitted) = truncate_deterministic(
+        let (bounded_text, omitted) = truncate_deterministic(
             &slice_ref.key,
             resolved.version,
             &resolved.payload,
@@ -211,6 +233,8 @@ pub fn assemble_l1_from_resolved(
         );
         let used_tokens = estimate_tokens(&bounded_text);
         remaining_budget = remaining_budget.saturating_sub(used_tokens);
+        slice_tokens = slice_tokens.saturating_add(used_tokens);
+        truncated_tokens = truncated_tokens.saturating_add(omitted);
 
         slices.push(L1Slice {
             key: slice_ref.key.clone(),
@@ -219,18 +243,50 @@ pub fn assemble_l1_from_resolved(
         });
     }
 
-    Ok(L1Frame {
+    Ok(L1AssemblyReport {
+        frame: L1Frame {
+            job_id,
+            task_id: task.id.clone(),
+            attempt,
+            instruction: task.instruction.clone(),
+            slices,
+            allowed_tools,
+            continuation,
+            read_versions,
+            expected_write_versions,
+            max_output_tokens: reserved_output_tokens,
+        },
+        total_tokens: static_tokens.saturating_add(slice_tokens),
+        truncated_tokens,
+        paged_in_keys: Vec::new(),
+    })
+}
+
+/// Pure deterministic L1 frame assembler following `RFC-002 §4.1–4.3`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_l1_from_resolved(
+    job_id: Uuid,
+    task: &TaskNode,
+    attempt: u32,
+    max_l1_tokens: u32,
+    reserved_output_tokens: u32,
+    resolved_reads: &BTreeMap<String, ResolvedSlice>,
+    expected_write_versions: BTreeMap<String, u64>,
+    allowed_tools: Vec<L1ToolSchema>,
+    continuation: Vec<ContinuationTurn>,
+) -> Result<L1Frame, AssemblyError> {
+    assemble_l1_from_resolved_with_report(
         job_id,
-        task_id: task.id.clone(),
+        task,
         attempt,
-        instruction: task.instruction.clone(),
-        slices,
+        max_l1_tokens,
+        reserved_output_tokens,
+        resolved_reads,
+        expected_write_versions,
         allowed_tools,
         continuation,
-        read_versions,
-        expected_write_versions,
-        max_output_tokens: reserved_output_tokens,
-    })
+    )
+    .map(|report| report.frame)
 }
 
 /// Deterministically truncates `content` to at most `max_tokens` whitespace-delimited tokens

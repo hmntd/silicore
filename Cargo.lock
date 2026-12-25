@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "silicore-dag"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jsonschema",
  "serde",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "silicore-kernel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "silicore-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "silicore-mem"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "redis",
  "serde",

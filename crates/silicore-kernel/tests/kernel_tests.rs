@@ -285,7 +285,7 @@ async fn http_healthz_returns_200_with_version() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["status"], "ok");
-    assert_eq!(json["version"], "0.3.0");
+    assert_eq!(json["version"], "0.4.0");
     assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
 }
 

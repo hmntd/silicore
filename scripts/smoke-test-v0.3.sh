@@ -94,7 +94,7 @@ for _ in $(seq 1 40); do
     if curl -sf "${KERNEL_URL}/healthz" >/dev/null 2>&1; then
         HEALTH="$(curl -s "${KERNEL_URL}/healthz")"
         echo "    silicore-kernel ready: ${HEALTH}"
-        python3 -c 'import json, sys; h = json.loads(sys.argv[1]); assert h["version"] == "0.3.0", h' "${HEALTH}"
+        python3 -c 'import json, sys; h = json.loads(sys.argv[1]); assert tuple(int(p) for p in h["version"].split(".")[:2]) >= (0, 3), h' "${HEALTH}"
         break
     fi
     sleep 0.25

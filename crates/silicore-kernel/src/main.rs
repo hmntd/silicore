@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     state.io_barrier.cancel_all();
     state.mcp.shutdown_all().await;
+    state.telemetry.shutdown().await;
 
     Ok(())
 }

@@ -13,8 +13,9 @@ use crate::keys::{
     CAS_COMMIT_LUA, continuation_frame, job_mem_keys, l3_artifact, mcp_server_tools,
 };
 use crate::tier::{
-    AssemblyError, L1Frame, L1ToolSchema, L3_INLINE_MAX_BYTES, L3MemoryRecord, MemoryTier,
-    ResolvedSlice, assemble_l1_from_resolved, estimate_tokens,
+    AssemblyError, L1AssemblyReport, L1Frame, L1ToolSchema, L3_INLINE_MAX_BYTES, L3MemoryRecord,
+    MemoryTier, RamPageInMetric, ResolvedSlice, assemble_l1_from_resolved_with_report,
+    estimate_tokens,
 };
 
 #[derive(Debug, Error)]
@@ -283,9 +284,9 @@ pub async fn save_continuation_state(
 
 /// Loads required/optional `memory_reads` from L3/RAM, injects allowlisted MCP tool schemas
 /// and `SUSPENDED_IO` continuation turns from Redis, captures `expected_write_versions`,
-/// and builds a bounded `L1Frame` (`RFC-002 §4.2`).
+/// and returns both the bounded `L1Frame` and assembly telemetry metrics (`RFC-002 §4.2`).
 #[allow(clippy::too_many_arguments)]
-pub async fn assemble_l1_frame(
+pub async fn assemble_l1_frame_with_report(
     redis: &mut ConnectionManager,
     pg: &PgPool,
     job_id: Uuid,
@@ -294,7 +295,7 @@ pub async fn assemble_l1_frame(
     max_l1_tokens: u32,
     reserved_output_tokens: u32,
     mcp_config: Option<&McpBusConfig>,
-) -> Result<L1Frame, AssemblyError> {
+) -> Result<L1AssemblyReport, AssemblyError> {
     let mut allowed_tools = Vec::new();
     if !task.mcp_permissions.is_empty() {
         let mut servers: BTreeSet<&str> = BTreeSet::new();
@@ -348,6 +349,7 @@ pub async fn assemble_l1_frame(
     }
 
     let mut resolved_reads = BTreeMap::new();
+    let mut paged_in_keys = Vec::new();
 
     for slice_ref in &task.memory_reads {
         let key = l3_artifact(job_id, &slice_ref.key);
@@ -368,7 +370,7 @@ pub async fn assemble_l1_frame(
 
         let tier = meta.get("tier").map(String::as_str).unwrap_or("L3");
         let payload = if tier == MemoryTier::Ram.as_str() {
-            page_in_artifact(pg, job_id, &slice_ref.key, version)
+            let paged = page_in_artifact(pg, job_id, &slice_ref.key, version)
                 .await
                 .map_err(|e| AssemblyError::Storage(e.to_string()))?
                 .ok_or_else(|| {
@@ -376,7 +378,14 @@ pub async fn assemble_l1_frame(
                         "RAM artifact missing in Postgres: job={job_id} key={} v={version}",
                         slice_ref.key
                     ))
-                })?
+                })?;
+            paged_in_keys.push(RamPageInMetric {
+                key: slice_ref.key.clone(),
+                version,
+                byte_size: paged.len(),
+                token_count: estimate_tokens(&paged),
+            });
+            paged
         } else {
             meta.get("payload").cloned().unwrap_or_default()
         };
@@ -410,7 +419,7 @@ pub async fn assemble_l1_frame(
         }
     };
 
-    assemble_l1_from_resolved(
+    let mut report = assemble_l1_from_resolved_with_report(
         job_id,
         task,
         attempt,
@@ -420,5 +429,35 @@ pub async fn assemble_l1_frame(
         expected_write_versions,
         allowed_tools,
         continuation,
+    )?;
+    report.paged_in_keys = paged_in_keys;
+    Ok(report)
+}
+
+/// Loads required/optional `memory_reads` from L3/RAM, injects allowlisted MCP tool schemas
+/// and `SUSPENDED_IO` continuation turns from Redis, captures `expected_write_versions`,
+/// and builds a bounded `L1Frame` (`RFC-002 §4.2`).
+#[allow(clippy::too_many_arguments)]
+pub async fn assemble_l1_frame(
+    redis: &mut ConnectionManager,
+    pg: &PgPool,
+    job_id: Uuid,
+    task: &TaskNode,
+    attempt: u32,
+    max_l1_tokens: u32,
+    reserved_output_tokens: u32,
+    mcp_config: Option<&McpBusConfig>,
+) -> Result<L1Frame, AssemblyError> {
+    assemble_l1_frame_with_report(
+        redis,
+        pg,
+        job_id,
+        task,
+        attempt,
+        max_l1_tokens,
+        reserved_output_tokens,
+        mcp_config,
     )
+    .await
+    .map(|report| report.frame)
 }

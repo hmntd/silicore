@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
 
+use dashmap::DashMap;
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use silicore_mcp::{
     McpBus, McpBusConfig, McpConfigError, McpServerConfig, McpToolDefinition, McpTransport,
     McpTransportClient, PeripheralEvent, PeripheralEventHook, PeripheralSnapshot, PeripheralState,
@@ -13,6 +15,11 @@ use silicore_mcp::{
 use silicore_mem::{mcp_server_state, mcp_server_tools};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
+
+use crate::telemetry::{
+    EventCategory, EventType, Severity, TelemetryDraft, TelemetryEmitter, new_span_id,
+    new_trace_id, sanitize_ident,
+};
 
 /// HTTP summary returned by `GET /v1/mcp/servers` and `POST /v1/mcp/reload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +46,8 @@ struct McpRegistryInner {
     reload_lock: Mutex<()>,
     config: RwLock<Option<McpBusConfig>>,
     servers: RwLock<BTreeMap<String, ServerEntry>>,
+    telemetry: Arc<std::sync::RwLock<Option<TelemetryEmitter>>>,
+    last_states: Arc<DashMap<String, PeripheralState>>,
 }
 
 /// Kernel-managed MCP peripheral registry, lifecycle supervisor, `McpBus`, and Redis cache.
@@ -50,7 +59,13 @@ pub struct McpRegistry {
 impl McpRegistry {
     pub fn empty(redis: ConnectionManager) -> Self {
         let limiter = Arc::new(RedisTokenBucketLimiter::new(redis.clone()));
-        let hook = build_redis_hook(redis.clone());
+        let telemetry = Arc::new(std::sync::RwLock::new(None));
+        let last_states = Arc::new(DashMap::new());
+        let hook = build_redis_hook(
+            redis.clone(),
+            Arc::clone(&telemetry),
+            Arc::clone(&last_states),
+        );
         let bus = McpBus::new(limiter, Some(hook));
         Self {
             inner: Arc::new(McpRegistryInner {
@@ -59,7 +74,17 @@ impl McpRegistry {
                 reload_lock: Mutex::new(()),
                 config: RwLock::new(None),
                 servers: RwLock::new(BTreeMap::new()),
+                telemetry,
+                last_states,
             }),
+        }
+    }
+
+    /// Attaches a [`TelemetryEmitter`] so peripheral and circuit state changes emit
+    /// `MCP_CIRCUIT_TRANSITION` events.
+    pub fn attach_telemetry(&self, telemetry: TelemetryEmitter) {
+        if let Ok(mut guard) = self.inner.telemetry.write() {
+            *guard = Some(telemetry);
         }
     }
 
@@ -126,6 +151,7 @@ impl McpRegistry {
         for (server_id, entry, removed_completely) in to_stop {
             let _ = entry.client.shutdown().await;
             if removed_completely {
+                self.inner.last_states.remove(&server_id);
                 delete_server_redis_keys(&self.inner.redis, &server_id).await;
             }
         }
@@ -135,7 +161,11 @@ impl McpRegistry {
             if kept.contains_key(&server_id) {
                 continue;
             }
-            let hook = build_redis_hook(self.inner.redis.clone());
+            let hook = build_redis_hook(
+                self.inner.redis.clone(),
+                Arc::clone(&self.inner.telemetry),
+                Arc::clone(&self.inner.last_states),
+            );
             match &server_cfg.transport {
                 McpTransport::Stdio { .. } => {
                     match StdioPeripheralSupervisor::spawn(server_cfg.clone(), Some(hook)) {
@@ -185,7 +215,6 @@ impl McpRegistry {
         }
 
         *self.inner.servers.write().await = kept;
-        self.inner.bus.set_bus_defaults(config.bus_defaults.clone());
         self.inner.bus.set_bus_defaults(config.bus_defaults.clone());
         *self.inner.config.write().await = Some(config);
 
@@ -246,17 +275,55 @@ pub fn load_manifest_from_path(path: &str) -> Result<McpBusConfig, String> {
     Ok(cfg)
 }
 
-fn build_redis_hook(redis: ConnectionManager) -> PeripheralEventHook {
+fn build_redis_hook(
+    redis: ConnectionManager,
+    telemetry: Arc<std::sync::RwLock<Option<TelemetryEmitter>>>,
+    last_states: Arc<DashMap<String, PeripheralState>>,
+) -> PeripheralEventHook {
     Arc::new(move |event| {
         let redis = redis.clone();
+        let telemetry = Arc::clone(&telemetry);
+        let last_states = Arc::clone(&last_states);
         Box::pin(async move {
-            match event {
+            let snapshot = match &event {
                 PeripheralEvent::StateChanged(snapshot) => {
-                    write_server_state(&redis, &snapshot).await;
+                    write_server_state(&redis, snapshot).await;
+                    snapshot.clone()
                 }
                 PeripheralEvent::ToolsDiscovered { snapshot, tools } => {
-                    write_server_tools_and_state(&redis, &snapshot, &tools).await;
+                    write_server_tools_and_state(&redis, snapshot, tools).await;
+                    snapshot.clone()
                 }
+            };
+
+            let prev = last_states.insert(snapshot.server_id.clone(), snapshot.state);
+            if prev != Some(snapshot.state)
+                && let Ok(guard) = telemetry.read()
+                && let Some(emitter) = guard.as_ref()
+            {
+                let severity = match snapshot.state {
+                    PeripheralState::Degraded
+                    | PeripheralState::CircuitOpen
+                    | PeripheralState::Backoff
+                    | PeripheralState::Disconnected => Severity::Warn,
+                    _ => Severity::Info,
+                };
+                emitter.emit(TelemetryDraft::new(
+                    new_trace_id(),
+                    new_span_id(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    EventCategory::McpBus,
+                    EventType::McpCircuitTransition,
+                    severity,
+                    json!({
+                        "server_id": sanitize_ident(&snapshot.server_id),
+                        "from_circuit_state": prev.unwrap_or(PeripheralState::Disconnected).as_str(),
+                        "circuit_state": snapshot.state.as_str(),
+                    }),
+                ));
             }
         })
     })

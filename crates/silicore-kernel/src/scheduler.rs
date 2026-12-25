@@ -6,9 +6,9 @@ use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 use silicore_dag::{CapabilityClass, TaskNode, TaskState};
 use silicore_mem::{
-    ACTIVE_JOBS_KEY, IO_DEADLINES_KEY, RETRY_QUEUE_KEY, assemble_l1_frame, core_affinity,
-    core_inbox, core_lease, core_meta, core_pool, core_running, job_children, job_meta, job_nodes,
-    run_queue, task_state,
+    ACTIVE_JOBS_KEY, IO_DEADLINES_KEY, RETRY_QUEUE_KEY, assemble_l1_frame_with_report,
+    core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running, job_children,
+    job_meta, job_nodes, run_queue, task_state,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use crate::io_barrier::{claim_suspended_io, cleanup_task_io_state};
 use crate::state::{AppState, now_ms};
+use crate::telemetry::{
+    EventCategory, EventType, Severity, TelemetryDraft, new_span_id, new_trace_id, sanitize_key,
+};
 use crate::worker::ExecutionErrorCode;
 
 const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
@@ -389,7 +392,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
             };
 
             let mcp_cfg = state.mcp.config_snapshot().await;
-            let frame = match assemble_l1_frame(
+            let report = match assemble_l1_frame_with_report(
                 &mut redis,
                 &state.pg,
                 job_id,
@@ -401,7 +404,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
             )
             .await
             {
-                Ok(frame) => frame,
+                Ok(report) => report,
                 Err(err) => {
                     warn!(%job_id, %task_id, error = %err, "L1 assembly failed; failing task");
                     cleanup_task_io_state(&mut redis, &state.io_barrier, job_id, &task_id).await;
@@ -418,6 +421,7 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                     continue;
                 }
             };
+            let frame = report.frame;
 
             let read_versions_json =
                 serde_json::to_string(&frame.read_versions).map_err(|e| e.to_string())?;
@@ -449,6 +453,70 @@ pub async fn dispatch_once(state: &AppState) -> Result<(), String> {
                 .query_async(&mut redis)
                 .await
                 .map_err(|e| e.to_string())?;
+
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+            let task_span_id = state.telemetry.begin_task_span(job_id, &task_id);
+            for paged in &report.paged_in_keys {
+                state.telemetry.emit(TelemetryDraft::new(
+                    trace_id.clone(),
+                    new_span_id(),
+                    Some(task_span_id.clone()),
+                    Some(job_id),
+                    Some(task_id.clone()),
+                    Some(worker_id),
+                    EventCategory::Memory,
+                    EventType::RamPagedIn,
+                    Severity::Info,
+                    serde_json::json!({
+                        "key": sanitize_key(&paged.key),
+                        "actual_version": paged.version,
+                        "token_count": paged.token_count,
+                        "byte_size": paged.byte_size,
+                        "tier": "RAM",
+                    }),
+                ));
+            }
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.clone(),
+                new_span_id(),
+                Some(task_span_id.clone()),
+                Some(job_id),
+                Some(task_id.clone()),
+                Some(worker_id),
+                EventCategory::Memory,
+                EventType::L1Assembled,
+                Severity::Info,
+                serde_json::json!({
+                    "token_count": report.total_tokens,
+                    "truncated_tokens": report.truncated_tokens,
+                    "tier": "L1",
+                }),
+            ));
+            let ready_at_ms: u64 = tmeta
+                .get("ready_at_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(started_at_ms);
+            let queue_wait_ms = started_at_ms.saturating_sub(ready_at_ms);
+            let affinity_hit = chosen.affinity_jobs.contains(&job_id);
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id,
+                task_span_id,
+                Some(root_span_id),
+                Some(job_id),
+                Some(task_id.clone()),
+                Some(worker_id),
+                EventCategory::Scheduler,
+                EventType::TaskDispatched,
+                Severity::Info,
+                serde_json::json!({
+                    "from_state": "READY",
+                    "to_state": "RUNNING",
+                    "capability": capability.as_str(),
+                    "attempt": attempt.max(1),
+                    "queue_wait_ms": queue_wait_ms,
+                    "affinity_hit": affinity_hit,
+                }),
+            ));
 
             state.inbox_notify.notify_waiters();
             debug!(%job_id, %task_id, %worker_id, %attempt, %capability, "dispatched task");
@@ -482,10 +550,50 @@ pub async fn reap_dead_cores_once(state: &AppState) -> Result<usize, String> {
             info!(%worker_id, %capability, "reaping expired worker core");
             reaped += 1;
 
+            let cmeta: BTreeMap<String, String> = redis
+                .hgetall(core_meta(worker_id))
+                .await
+                .unwrap_or_default();
+            let provider = cmeta
+                .get("provider")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_owned());
+            let model_id = cmeta
+                .get("model_id")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_owned());
+            let max_threads: u16 = cmeta
+                .get("max_concurrent_threads")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .max(1);
+
             let running_members: Vec<String> = redis
                 .smembers(core_running(worker_id))
                 .await
                 .map_err(|e| e.to_string())?;
+
+            state.telemetry.emit(TelemetryDraft::new(
+                new_trace_id(),
+                new_span_id(),
+                None,
+                None,
+                None,
+                Some(worker_id),
+                EventCategory::Core,
+                EventType::CoreEvicted,
+                Severity::Error,
+                serde_json::json!({
+                    "capability": capability.as_str(),
+                    "provider": provider,
+                    "model_id": model_id,
+                    "active_threads": running_members.len(),
+                    "max_threads": max_threads,
+                    "orphaned_tasks": running_members.len(),
+                }),
+            ));
 
             let _: () = redis::pipe()
                 .atomic()
@@ -579,11 +687,43 @@ pub async fn sweep_retries_and_timeouts_once(state: &AppState) -> Result<(), Str
         let score = runq_score(node.priority, now);
         let _: () = redis::pipe()
             .atomic()
-            .hset(&tkey, "state", TaskState::Ready.as_str())
+            .hset_multiple(
+                &tkey,
+                &[
+                    ("state", TaskState::Ready.as_str().to_owned()),
+                    ("ready_at_ms", now.to_string()),
+                ],
+            )
             .zadd(run_queue(capability), &member, score)
             .query_async(&mut redis)
             .await
             .map_err(|e| e.to_string())?;
+        let attempt: u32 = tmeta
+            .get("attempt")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+        let mut payload = serde_json::json!({
+            "from_state": "RETRY_WAIT",
+            "to_state": "READY",
+            "capability": capability.as_str(),
+            "reason": "retry_backoff_elapsed",
+        });
+        if attempt >= 1 {
+            payload["attempt"] = serde_json::json!(attempt);
+        }
+        state.telemetry.emit(TelemetryDraft::new(
+            trace_id,
+            new_span_id(),
+            Some(root_span_id),
+            Some(job_id),
+            Some(task_id),
+            None,
+            EventCategory::Scheduler,
+            EventType::TaskStateChanged,
+            Severity::Info,
+            payload,
+        ));
         promoted_any = true;
     }
 
@@ -744,13 +884,21 @@ pub async fn handle_task_failure(
         return Err(format!("missing task node {task_id} for job {job_id}"));
     };
     let tkey = task_state(job_id, task_id);
+    let prev_meta: BTreeMap<String, String> = redis.hgetall(&tkey).await.unwrap_or_default();
+    let from_state = prev_meta
+        .get("state")
+        .and_then(|s| TaskState::from_str(s).ok())
+        .unwrap_or(TaskState::Running);
+    let safe_reason = if reason.is_empty() {
+        "task_failure"
+    } else {
+        reason
+    };
 
     if retryable && attempt < u32::from(node.retry_policy.max_attempts) {
-        let current_cap: CapabilityClass = redis
-            .hget::<_, _, Option<String>>(&tkey, "capability")
-            .await
-            .map_err(|e| e.to_string())?
-            .and_then(|s| CapabilityClass::from_str(&s).ok())
+        let current_cap: CapabilityClass = prev_meta
+            .get("capability")
+            .and_then(|s| CapabilityClass::from_str(s).ok())
             .unwrap_or(node.capability);
 
         let escalate =
@@ -786,6 +934,47 @@ pub async fn handle_task_failure(
             .await
             .map_err(|e| e.to_string())?;
 
+        let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+        state.telemetry.emit(TelemetryDraft::new(
+            trace_id.clone(),
+            new_span_id(),
+            Some(root_span_id.clone()),
+            Some(job_id),
+            Some(task_id.to_owned()),
+            None,
+            EventCategory::Scheduler,
+            EventType::TaskStateChanged,
+            Severity::Warn,
+            serde_json::json!({
+                "from_state": from_state.as_str(),
+                "to_state": "RETRY_WAIT",
+                "capability": next_cap.as_str(),
+                "attempt": attempt.max(1),
+                "reason": safe_reason,
+            }),
+        ));
+        if escalate.is_some() && next_cap != current_cap {
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id,
+                new_span_id(),
+                Some(root_span_id),
+                Some(job_id),
+                Some(task_id.to_owned()),
+                None,
+                EventCategory::Scheduler,
+                EventType::TaskEscalated,
+                Severity::Warn,
+                serde_json::json!({
+                    "from_state": from_state.as_str(),
+                    "to_state": "RETRY_WAIT",
+                    "capability": current_cap.as_str(),
+                    "escalated_to": next_cap.as_str(),
+                    "attempt": attempt.max(1),
+                    "reason": safe_reason,
+                }),
+            ));
+        }
+
         debug!(%job_id, %task_id, %attempt, %next_cap, %ready_at_ms, "scheduled task retry");
         return Ok(TaskState::RetryWait);
     }
@@ -806,6 +995,31 @@ pub async fn handle_task_failure(
         .query_async(&mut redis)
         .await
         .map_err(|e| e.to_string())?;
+
+    let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+    let cap_str = prev_meta
+        .get("capability")
+        .cloned()
+        .unwrap_or_else(|| node.capability.as_str().to_owned());
+    state.telemetry.emit(TelemetryDraft::new(
+        trace_id,
+        new_span_id(),
+        Some(root_span_id),
+        Some(job_id),
+        Some(task_id.to_owned()),
+        None,
+        EventCategory::Scheduler,
+        EventType::TaskStateChanged,
+        Severity::Error,
+        serde_json::json!({
+            "from_state": from_state.as_str(),
+            "to_state": "FAILED",
+            "capability": cap_str,
+            "attempt": attempt.max(1),
+            "reason": safe_reason,
+        }),
+    ));
+    state.telemetry.clear_task_span(job_id, task_id);
 
     cascade_cancel_downstream(state, &mut redis, job_id, task_id).await?;
     reconcile_job_status(state, job_id).await?;
@@ -869,6 +1083,34 @@ async fn cascade_cancel_downstream(
                 let _ = release_core_slot(redis, wid, job_id, &child).await;
             }
 
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+            let mut payload = serde_json::json!({
+                "from_state": cstate.unwrap_or(TaskState::Pending).as_str(),
+                "to_state": "CANCELLED",
+                "capability": cap.unwrap_or(CapabilityClass::FastExtract).as_str(),
+                "reason": "upstream_task_failed",
+            });
+            let c_attempt: u32 = cmeta
+                .get("attempt")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if c_attempt >= 1 {
+                payload["attempt"] = serde_json::json!(c_attempt);
+            }
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id,
+                new_span_id(),
+                Some(root_span_id),
+                Some(job_id),
+                Some(child.clone()),
+                None,
+                EventCategory::Scheduler,
+                EventType::TaskStateChanged,
+                Severity::Warn,
+                payload,
+            ));
+            state.telemetry.clear_task_span(job_id, &child);
+
             queue.push_back(child);
         }
     }
@@ -926,8 +1168,41 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
         if let Some(wid) = tmeta.get("worker_id").and_then(|s| Uuid::parse_str(s).ok()) {
             let _ = release_core_slot(&mut redis, wid, job_id, &task_id).await;
         }
+
+        let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+        let safe_reason = if reason.is_empty() {
+            "job_aborted"
+        } else {
+            reason
+        };
+        let mut payload = serde_json::json!({
+            "from_state": tstate.unwrap_or(TaskState::Pending).as_str(),
+            "to_state": "CANCELLED",
+            "capability": cap.unwrap_or(CapabilityClass::FastExtract).as_str(),
+            "reason": safe_reason,
+        });
+        let t_attempt: u32 = tmeta
+            .get("attempt")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if t_attempt >= 1 {
+            payload["attempt"] = serde_json::json!(t_attempt);
+        }
+        state.telemetry.emit(TelemetryDraft::new(
+            trace_id,
+            new_span_id(),
+            Some(root_span_id),
+            Some(job_id),
+            Some(task_id.clone()),
+            None,
+            EventCategory::Scheduler,
+            EventType::TaskStateChanged,
+            Severity::Warn,
+            payload,
+        ));
     }
 
+    let jmeta: BTreeMap<String, String> = redis.hgetall(job_meta(job_id)).await.unwrap_or_default();
     let _: () = redis::pipe()
         .atomic()
         .hset_multiple(
@@ -940,6 +1215,45 @@ pub async fn abort_job(state: &AppState, job_id: Uuid, reason: &str) -> Result<(
         .map_err(|e| e.to_string())?;
 
     sync_job_to_postgres(&mut redis, &state.pg, job_id, "FAILED").await?;
+
+    let (trace_id, root_span_id, cached_started, cached_nodes) = state.telemetry.job_trace(job_id);
+    let created_at_ms: u64 = jmeta
+        .get("created_at_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cached_started);
+    let node_count: usize = jmeta
+        .get("node_count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cached_nodes)
+        .max(1);
+    let tokens_used: u64 = jmeta
+        .get("tokens_used")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let cost_usd: f64 = jmeta
+        .get("cost_usd")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    state.telemetry.emit(TelemetryDraft::new(
+        trace_id,
+        root_span_id,
+        None,
+        Some(job_id),
+        None,
+        None,
+        EventCategory::Job,
+        EventType::JobBudgetAborted,
+        Severity::Error,
+        serde_json::json!({
+            "node_count": node_count,
+            "tokens_used": tokens_used,
+            "cost_usd": cost_usd,
+            "wall_time_ms": now_ms().saturating_sub(created_at_ms),
+            "abort_reason": reason,
+        }),
+    ));
+    state.telemetry.clear_job_trace(job_id);
     state.dispatch_notify.notify_waiters();
     Ok(())
 }
@@ -985,6 +1299,7 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
     }
 
     let final_status = if any_failed { "FAILED" } else { "COMPLETED" };
+    let jmeta: BTreeMap<String, String> = redis.hgetall(job_meta(job_id)).await.unwrap_or_default();
     let _: () = redis::pipe()
         .atomic()
         .hset(job_meta(job_id), "status", final_status)
@@ -994,6 +1309,50 @@ pub async fn reconcile_job_status(state: &AppState, job_id: Uuid) -> Result<(), 
         .map_err(|e| e.to_string())?;
 
     sync_job_to_postgres(&mut redis, &state.pg, job_id, final_status).await?;
+
+    let (trace_id, root_span_id, cached_started, cached_nodes) = state.telemetry.job_trace(job_id);
+    let created_at_ms: u64 = jmeta
+        .get("created_at_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cached_started);
+    let node_count: usize = jmeta
+        .get("node_count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cached_nodes)
+        .max(1);
+    let tokens_used: u64 = jmeta
+        .get("tokens_used")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let cost_usd: f64 = jmeta
+        .get("cost_usd")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let (event_type, severity) = if any_failed {
+        (EventType::JobFailed, Severity::Error)
+    } else {
+        (EventType::JobCompleted, Severity::Info)
+    };
+    state.telemetry.emit(TelemetryDraft::new(
+        trace_id,
+        root_span_id,
+        None,
+        Some(job_id),
+        None,
+        None,
+        EventCategory::Job,
+        event_type,
+        severity,
+        serde_json::json!({
+            "node_count": node_count,
+            "tokens_used": tokens_used,
+            "cost_usd": cost_usd,
+            "wall_time_ms": now_ms().saturating_sub(created_at_ms),
+            "abort_reason": null,
+        }),
+    ));
+    state.telemetry.clear_job_trace(job_id);
     info!(%job_id, status = final_status, "job reached terminal state");
     Ok(())
 }

@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use silicore_dag::{CapabilityClass, TaskDag, TaskState, validate_dag};
 use silicore_mem::{
     ACTIVE_JOBS_KEY, CasCommitOutcome, ContinuationState, IO_DEADLINES_KEY, L1Frame,
-    cas_commit_artifact, core_affinity, core_inbox, core_lease, core_meta, core_pool, core_running,
-    io_pending, io_results, job_children, job_mem_keys, job_meta, job_nodes, l3_artifact,
-    load_continuation_state, run_queue, save_continuation_state, seed_initial_artifact, task_deps,
-    task_state,
+    L3_INLINE_MAX_BYTES, cas_commit_artifact, core_affinity, core_inbox, core_lease, core_meta,
+    core_pool, core_running, estimate_tokens, io_pending, io_results, job_children, job_mem_keys,
+    job_meta, job_nodes, l3_artifact, load_continuation_state, run_queue, save_continuation_state,
+    seed_initial_artifact, task_deps, task_state,
 };
 use uuid::Uuid;
 
@@ -34,6 +34,10 @@ use crate::scheduler::{
     runq_score, sync_job_to_postgres, task_member,
 };
 use crate::state::{AppState, now_ms};
+use crate::telemetry::{
+    EventCategory, EventType, Severity, TelemetryDraft, new_span_id, new_trace_id, sanitize_ident,
+    sanitize_key,
+};
 use crate::worker::{
     CoreHeartbeat, CorePricing, CoreRegistration, ExecutionErrorCode, WorkerExecutionResult,
     WorkerOutcome,
@@ -255,6 +259,25 @@ async fn register_core_handler(
         );
     }
 
+    state.telemetry.emit(TelemetryDraft::new(
+        new_trace_id(),
+        new_span_id(),
+        None,
+        None,
+        None,
+        Some(worker_id),
+        EventCategory::Core,
+        EventType::CoreRegistered,
+        Severity::Info,
+        serde_json::json!({
+            "capability": reg.capability.as_str(),
+            "provider": if reg.provider.is_empty() { "unknown" } else { reg.provider.as_str() },
+            "model_id": if reg.model_id.is_empty() { "unknown" } else { reg.model_id.as_str() },
+            "active_threads": 0,
+            "max_threads": reg.max_concurrent_threads.max(1),
+        }),
+    ));
+
     state.dispatch_notify.notify_waiters();
     (
         StatusCode::CREATED,
@@ -287,21 +310,41 @@ async fn heartbeat_core_handler(
     }
 
     let mut redis = state.redis.clone();
-    let exists: bool = match redis.exists(core_meta(worker_id)).await {
-        Ok(v) => v,
+    let meta: BTreeMap<String, String> = match redis.hgetall(core_meta(worker_id)).await {
+        Ok(m) => m,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if !exists {
+    if meta.is_empty() {
         return json_error(StatusCode::NOT_FOUND, "worker core not registered");
     }
 
-    let kernel_active: u16 = redis
-        .hget::<_, _, Option<String>>(core_meta(worker_id), "active_threads")
-        .await
-        .ok()
-        .flatten()
+    let kernel_active: u16 = meta
+        .get("active_threads")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let was_draining = meta
+        .get("drain_mode")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let cap_str = meta
+        .get("capability")
+        .cloned()
+        .unwrap_or_else(|| "fast_extract".to_owned());
+    let provider = meta
+        .get("provider")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let model_id = meta
+        .get("model_id")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let max_threads: u16 = meta
+        .get("max_concurrent_threads")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     if kernel_active != hb.active_threads {
         tracing::debug!(
             %worker_id,
@@ -330,6 +373,43 @@ async fn heartbeat_core_handler(
 
     if let Err(err) = res {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    let hb_trace = new_trace_id();
+    let hb_payload = serde_json::json!({
+        "capability": cap_str,
+        "provider": provider,
+        "model_id": model_id,
+        "active_threads": kernel_active,
+        "max_threads": max_threads,
+        "avg_ttft_ms": hb.health.avg_ttft_ms,
+        "upstream_error_rate_1m": hb.health.upstream_error_rate_1m.clamp(0.0, 1.0),
+    });
+    state.telemetry.emit(TelemetryDraft::new(
+        hb_trace.clone(),
+        new_span_id(),
+        None,
+        None,
+        None,
+        Some(worker_id),
+        EventCategory::Core,
+        EventType::CoreHeartbeatSummary,
+        Severity::Debug,
+        hb_payload.clone(),
+    ));
+    if !was_draining && hb.drain_mode {
+        state.telemetry.emit(TelemetryDraft::new(
+            hb_trace,
+            new_span_id(),
+            None,
+            None,
+            None,
+            Some(worker_id),
+            EventCategory::Core,
+            EventType::CoreDraining,
+            Severity::Warn,
+            hb_payload,
+        ));
     }
 
     if !hb.drain_mode {
@@ -388,6 +468,50 @@ async fn delete_core_handler(
     }
     if let Err(err) = pipe.query_async::<()>(&mut redis).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    let was_draining = meta
+        .get("drain_mode")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    if !was_draining {
+        let cap_str = meta
+            .get("capability")
+            .cloned()
+            .unwrap_or_else(|| "fast_extract".to_owned());
+        let provider = meta
+            .get("provider")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let model_id = meta
+            .get("model_id")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let max_threads: u16 = meta
+            .get("max_concurrent_threads")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .max(1);
+        state.telemetry.emit(TelemetryDraft::new(
+            new_trace_id(),
+            new_span_id(),
+            None,
+            None,
+            None,
+            Some(worker_id),
+            EventCategory::Core,
+            EventType::CoreDraining,
+            Severity::Info,
+            serde_json::json!({
+                "capability": cap_str,
+                "provider": provider,
+                "model_id": model_id,
+                "active_threads": active_threads,
+                "max_threads": max_threads,
+            }),
+        ));
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -536,6 +660,15 @@ async fn submit_job_handler(
     }
 
     let mut redis = state.redis.clone();
+    let trace_id = new_trace_id();
+    let root_span_id = new_span_id();
+    state.telemetry.register_job_trace(
+        job_id,
+        trace_id.clone(),
+        root_span_id.clone(),
+        now,
+        dag.nodes.len(),
+    );
 
     if let Err(err) = redis::pipe()
         .atomic()
@@ -550,6 +683,9 @@ async fn submit_job_handler(
                 ("deadline_ms", deadline_ms.to_string()),
                 ("node_count", dag.nodes.len().to_string()),
                 ("routing_tokens", "0".to_owned()),
+                ("trace_id", trace_id.clone()),
+                ("root_span_id", root_span_id.clone()),
+                ("created_at_ms", now.to_string()),
             ],
         )
         .sadd(ACTIVE_JOBS_KEY, job_id.to_string())
@@ -564,10 +700,38 @@ async fn submit_job_handler(
             serde_json::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        if let Err(err) =
-            seed_initial_artifact(&mut redis, &state.pg, job_id, key, now, &raw_payload).await
+        let seeded_ver = match seed_initial_artifact(
+            &mut redis,
+            &state.pg,
+            job_id,
+            key,
+            now,
+            &raw_payload,
+        )
+        .await
         {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+            Ok(v) => v,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+        if raw_payload.len() > L3_INLINE_MAX_BYTES {
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.clone(),
+                new_span_id(),
+                Some(root_span_id.clone()),
+                Some(job_id),
+                None,
+                None,
+                EventCategory::Memory,
+                EventType::RamPagedOut,
+                Severity::Info,
+                serde_json::json!({
+                    "key": sanitize_key(key),
+                    "actual_version": seeded_ver,
+                    "token_count": estimate_tokens(&raw_payload),
+                    "byte_size": raw_payload.len(),
+                    "tier": "RAM",
+                }),
+            ));
         }
     }
 
@@ -595,6 +759,7 @@ async fn submit_job_handler(
                     ("state", initial_state.as_str().to_owned()),
                     ("attempt", "0".to_owned()),
                     ("capability", node.capability.as_str().to_owned()),
+                    ("ready_at_ms", now.to_string()),
                 ],
             );
 
@@ -613,6 +778,25 @@ async fn submit_job_handler(
     if let Err(err) = pipe.query_async::<()>(&mut redis).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
     }
+
+    state.telemetry.emit(TelemetryDraft::new(
+        trace_id,
+        root_span_id,
+        None,
+        Some(job_id),
+        None,
+        None,
+        EventCategory::Job,
+        EventType::JobAdmitted,
+        Severity::Info,
+        serde_json::json!({
+            "node_count": dag.nodes.len().max(1),
+            "tokens_used": 0,
+            "cost_usd": 0.0,
+            "wall_time_ms": 0,
+            "abort_reason": null,
+        }),
+    ));
 
     state.dispatch_notify.notify_waiters();
 
@@ -817,6 +1001,42 @@ async fn submit_task_result_handler(
             .into_response();
     }
 
+    let token_pct = if max_tokens > 0 && max_tokens < u64::MAX {
+        (tokens_used as f64 / max_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+    let cost_pct = if max_cost_usd > 0.0 && max_cost_usd.is_finite() && max_cost_usd < 1e100 {
+        (cost_usd / max_cost_usd) * 100.0
+    } else {
+        0.0
+    };
+    let budget_pct = token_pct.max(cost_pct);
+    if budget_pct >= 80.0 {
+        let warned: i64 = redis
+            .hset_nx(&jmeta_key, "budget_warned", "1")
+            .await
+            .unwrap_or(0);
+        if warned == 1 {
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(result.job_id);
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id,
+                new_span_id(),
+                Some(root_span_id),
+                Some(result.job_id),
+                Some(result.task_id.clone()),
+                Some(result.worker_id),
+                EventCategory::Security,
+                EventType::BudgetThresholdWarning,
+                Severity::Warn,
+                serde_json::json!({
+                    "violation_code": "BUDGET_THRESHOLD_WARNING",
+                    "budget_pct": budget_pct.clamp(0.0, 100.0),
+                }),
+            ));
+        }
+    }
+
     let _ = sync_job_to_postgres(&mut redis, &state.pg, result.job_id, "RUNNING").await;
 
     // Gate 2: Outcome dispatch.
@@ -892,6 +1112,26 @@ async fn submit_task_result_handler(
                         requires_explicit,
                         "ERR_MCP_PERMISSION_DENIED: unauthorized MCP_TOOL_CALL blocked before suspension"
                     );
+                    let (trace_id, _, _, _) = state.telemetry.job_trace(result.job_id);
+                    let parent_span_id = state
+                        .telemetry
+                        .current_task_span(result.job_id, &result.task_id);
+                    state.telemetry.emit(TelemetryDraft::new(
+                        trace_id,
+                        new_span_id(),
+                        Some(parent_span_id),
+                        Some(result.job_id),
+                        Some(result.task_id.clone()),
+                        Some(result.worker_id),
+                        EventCategory::Security,
+                        EventType::McpPermissionDenied,
+                        Severity::Warn,
+                        serde_json::json!({
+                            "server_id": sanitize_ident(&tc.server),
+                            "tool": sanitize_ident(&tc.tool),
+                            "violation_code": "ERR_MCP_PERMISSION_DENIED",
+                        }),
+                    ));
                     io_barrier::cleanup_task_io_state(
                         &mut redis,
                         &state.io_barrier,
@@ -1017,6 +1257,34 @@ async fn submit_task_result_handler(
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
             }
 
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(result.job_id);
+            let task_span_id = state
+                .telemetry
+                .current_task_span(result.job_id, &result.task_id);
+            let current_cap = tmeta
+                .get("capability")
+                .cloned()
+                .unwrap_or_else(|| task_node.capability.as_str().to_owned());
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id,
+                task_span_id,
+                Some(root_span_id),
+                Some(result.job_id),
+                Some(result.task_id.clone()),
+                Some(result.worker_id),
+                EventCategory::Scheduler,
+                EventType::TaskStateChanged,
+                Severity::Info,
+                serde_json::json!({
+                    "from_state": "RUNNING",
+                    "to_state": "SUSPENDED_IO",
+                    "capability": current_cap,
+                    "attempt": result.attempt.max(1),
+                    "reason": "mcp_tool_call_fanout",
+                    "pending_call_count": pending_count,
+                }),
+            ));
+
             io_barrier::spawn_fanout(
                 state.clone(),
                 result.job_id,
@@ -1113,9 +1381,78 @@ async fn submit_task_result_handler(
                 .await
                 {
                     Ok(CasCommitOutcome::Committed { version }) => {
+                        let (trace_id, _, _, _) = state.telemetry.job_trace(result.job_id);
+                        let parent_span_id = state
+                            .telemetry
+                            .current_task_span(result.job_id, &result.task_id);
+                        let byte_size = raw_payload.len();
+                        let token_count = estimate_tokens(&raw_payload);
+                        let is_ram = byte_size > L3_INLINE_MAX_BYTES;
+                        let tier = if is_ram { "RAM" } else { "L3" };
+                        let safe_key = sanitize_key(out_key);
+                        state.telemetry.emit(TelemetryDraft::new(
+                            trace_id.clone(),
+                            new_span_id(),
+                            Some(parent_span_id.clone()),
+                            Some(result.job_id),
+                            Some(result.task_id.clone()),
+                            Some(result.worker_id),
+                            EventCategory::Memory,
+                            EventType::L3CasCommitted,
+                            Severity::Info,
+                            serde_json::json!({
+                                "key": safe_key,
+                                "expected_version": expected_ver,
+                                "actual_version": version,
+                                "token_count": token_count,
+                                "byte_size": byte_size,
+                                "tier": tier,
+                            }),
+                        ));
+                        if is_ram {
+                            state.telemetry.emit(TelemetryDraft::new(
+                                trace_id,
+                                new_span_id(),
+                                Some(parent_span_id),
+                                Some(result.job_id),
+                                Some(result.task_id.clone()),
+                                Some(result.worker_id),
+                                EventCategory::Memory,
+                                EventType::RamPagedOut,
+                                Severity::Info,
+                                serde_json::json!({
+                                    "key": safe_key,
+                                    "actual_version": version,
+                                    "token_count": token_count,
+                                    "byte_size": byte_size,
+                                    "tier": "RAM",
+                                }),
+                            ));
+                        }
                         committed.insert(out_key.clone(), version);
                     }
                     Ok(CasCommitOutcome::Conflict { actual_version }) => {
+                        let (trace_id, _, _, _) = state.telemetry.job_trace(result.job_id);
+                        let parent_span_id = state
+                            .telemetry
+                            .current_task_span(result.job_id, &result.task_id);
+                        state.telemetry.emit(TelemetryDraft::new(
+                            trace_id,
+                            new_span_id(),
+                            Some(parent_span_id),
+                            Some(result.job_id),
+                            Some(result.task_id.clone()),
+                            Some(result.worker_id),
+                            EventCategory::Memory,
+                            EventType::L3CasConflict,
+                            Severity::Warn,
+                            serde_json::json!({
+                                "key": sanitize_key(out_key),
+                                "expected_version": expected_ver,
+                                "actual_version": actual_version,
+                                "tier": "L3",
+                            }),
+                        ));
                         let msg = format!(
                             "CAS_CONFLICT on key {out_key:?}: expected v{expected_ver}, actual v{actual_version}"
                         );
@@ -1169,6 +1506,35 @@ async fn submit_task_result_handler(
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
             }
 
+            let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(result.job_id);
+            let task_span_id = state
+                .telemetry
+                .current_task_span(result.job_id, &result.task_id);
+            let current_cap = tmeta
+                .get("capability")
+                .cloned()
+                .unwrap_or_else(|| task_node.capability.as_str().to_owned());
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.clone(),
+                task_span_id,
+                Some(root_span_id.clone()),
+                Some(result.job_id),
+                Some(result.task_id.clone()),
+                Some(result.worker_id),
+                EventCategory::Scheduler,
+                EventType::TaskStateChanged,
+                Severity::Info,
+                serde_json::json!({
+                    "from_state": "RUNNING",
+                    "to_state": "COMPLETED",
+                    "capability": current_cap,
+                    "attempt": result.attempt.max(1),
+                }),
+            ));
+            state
+                .telemetry
+                .clear_task_span(result.job_id, &result.task_id);
+
             let children: Vec<String> = redis
                 .smembers(job_children(result.job_id, &result.task_id))
                 .await
@@ -1189,15 +1555,39 @@ async fn submit_task_result_handler(
                     if let Ok(Some(child_node)) =
                         load_task_node(&mut redis, result.job_id, &child).await
                     {
+                        let ready_ts = now_ms();
                         let member = task_member(result.job_id, &child);
-                        let score = runq_score(child_node.priority, now_ms());
+                        let score = runq_score(child_node.priority, ready_ts);
                         let _: () = redis::pipe()
                             .atomic()
-                            .hset(&ckey, "state", TaskState::Ready.as_str())
+                            .hset_multiple(
+                                &ckey,
+                                &[
+                                    ("state", TaskState::Ready.as_str().to_owned()),
+                                    ("ready_at_ms", ready_ts.to_string()),
+                                ],
+                            )
                             .zadd(run_queue(child_node.capability), member, score)
                             .query_async(&mut redis)
                             .await
                             .unwrap_or(());
+                        state.telemetry.emit(TelemetryDraft::new(
+                            trace_id.clone(),
+                            new_span_id(),
+                            Some(root_span_id.clone()),
+                            Some(result.job_id),
+                            Some(child.clone()),
+                            None,
+                            EventCategory::Scheduler,
+                            EventType::TaskStateChanged,
+                            Severity::Info,
+                            serde_json::json!({
+                                "from_state": "PENDING",
+                                "to_state": "READY",
+                                "capability": child_node.capability.as_str(),
+                                "reason": "dependencies_satisfied",
+                            }),
+                        ));
                         unlocked.push(child);
                     }
                 }

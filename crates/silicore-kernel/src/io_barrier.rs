@@ -10,10 +10,10 @@ use serde_json::Value;
 use silicore_dag::{CapabilityClass, TaskNode, TaskState};
 use silicore_mcp::{BusCallOutcome, ToolCallRequest};
 use silicore_mem::{
-    ContinuationTurn, IO_BARRIER_RECORD_LUA, IO_DEADLINES_KEY, ToolResultEnvelope,
-    ToolResultStatus, cas_commit_artifact, continuation_frame, io_pending, io_results, job_meta,
-    l3_artifact, load_continuation_state, normalize_spill_key, run_queue, save_continuation_state,
-    task_state, utf8_safe_prefix,
+    ContinuationTurn, IO_BARRIER_RECORD_LUA, IO_DEADLINES_KEY, L3_INLINE_MAX_BYTES,
+    ToolResultEnvelope, ToolResultStatus, cas_commit_artifact, continuation_frame, estimate_tokens,
+    io_pending, io_results, job_meta, l3_artifact, load_continuation_state, normalize_spill_key,
+    run_queue, save_continuation_state, task_state, utf8_safe_prefix,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 use crate::scheduler::{handle_task_failure, runq_score, task_member};
 use crate::state::{AppState, now_ms};
+use crate::telemetry::{
+    EventCategory, EventType, Severity, TelemetryDraft, new_span_id, sanitize_ident, sanitize_key,
+};
 use crate::worker::{ExecutionErrorCode, McpToolCall};
 
 /// Atomic state guard for transitioning a task out of `SUSPENDED_IO` exactly once.
@@ -176,6 +179,28 @@ pub fn spawn_fanout(
         let cancel = cancel.clone();
 
         tokio::spawn(async move {
+            let (trace_id, _, _, _) = state.telemetry.job_trace(job_id);
+            let parent_span_id = state.telemetry.current_task_span(job_id, &task.id);
+            let call_span_id = new_span_id();
+            let safe_server = sanitize_ident(&tc.server);
+            let safe_tool = sanitize_ident(&tc.tool);
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.clone(),
+                call_span_id.clone(),
+                Some(parent_span_id.clone()),
+                Some(job_id),
+                Some(task.id.clone()),
+                None,
+                EventCategory::McpBus,
+                EventType::McpCallStarted,
+                Severity::Info,
+                serde_json::json!({
+                    "server_id": safe_server,
+                    "tool": safe_tool,
+                    "call_id": tc.call_id,
+                }),
+            ));
+
             let remaining_ms = deadline_ms.saturating_sub(now_ms());
             let outcome = if remaining_ms == 0 {
                 BusCallOutcome::InfrastructureFault {
@@ -207,19 +232,61 @@ pub fn spawn_fanout(
                 BusCallOutcome::Ok {
                     content,
                     latency_ms,
-                    ..
+                    rate_limit_wait_ms,
                 } => {
+                    if rate_limit_wait_ms > 0 {
+                        state.telemetry.emit(TelemetryDraft::new(
+                            trace_id.clone(),
+                            new_span_id(),
+                            Some(call_span_id.clone()),
+                            Some(job_id),
+                            Some(task.id.clone()),
+                            None,
+                            EventCategory::McpBus,
+                            EventType::McpRateLimited,
+                            Severity::Warn,
+                            serde_json::json!({
+                                "server_id": safe_server,
+                                "tool": safe_tool,
+                                "call_id": tc.call_id,
+                                "wait_ms": rate_limit_wait_ms,
+                            }),
+                        ));
+                    }
                     let envelope = build_ok_envelope(
                         &state,
                         job_id,
                         &task.id,
                         &tc.server,
+                        &tc.tool,
                         &tc.call_id,
                         content,
                         latency_ms,
                         spill_preview_bytes,
+                        &trace_id,
+                        &call_span_id,
                     )
                     .await;
+                    state.telemetry.emit(TelemetryDraft::new(
+                        trace_id.clone(),
+                        call_span_id,
+                        Some(parent_span_id),
+                        Some(job_id),
+                        Some(task.id.clone()),
+                        None,
+                        EventCategory::McpBus,
+                        EventType::McpCallCompleted,
+                        Severity::Info,
+                        serde_json::json!({
+                            "server_id": safe_server,
+                            "tool": safe_tool,
+                            "call_id": tc.call_id,
+                            "latency_ms": latency_ms,
+                            "wait_ms": rate_limit_wait_ms,
+                            "status": "OK",
+                            "spill_key": envelope.spill_key.as_deref().map(sanitize_key),
+                        }),
+                    ));
                     record_and_maybe_resume(
                         &state, job_id, &task, attempt, round, &cancel, envelope,
                     )
@@ -230,6 +297,43 @@ pub fn spawn_fanout(
                     message,
                     latency_ms,
                 } => {
+                    if error_code == "ERR_MCP_SCHEMA_INVALID" {
+                        state.telemetry.emit(TelemetryDraft::new(
+                            trace_id.clone(),
+                            new_span_id(),
+                            Some(call_span_id.clone()),
+                            Some(job_id),
+                            Some(task.id.clone()),
+                            None,
+                            EventCategory::Security,
+                            EventType::McpSchemaRejected,
+                            Severity::Warn,
+                            serde_json::json!({
+                                "server_id": safe_server,
+                                "tool": safe_tool,
+                                "violation_code": error_code,
+                            }),
+                        ));
+                    }
+                    state.telemetry.emit(TelemetryDraft::new(
+                        trace_id.clone(),
+                        call_span_id,
+                        Some(parent_span_id),
+                        Some(job_id),
+                        Some(task.id.clone()),
+                        None,
+                        EventCategory::McpBus,
+                        EventType::McpCallCompleted,
+                        Severity::Warn,
+                        serde_json::json!({
+                            "server_id": safe_server,
+                            "tool": safe_tool,
+                            "call_id": tc.call_id,
+                            "latency_ms": latency_ms,
+                            "status": "ERROR",
+                            "spill_key": null,
+                        }),
+                    ));
                     let envelope = ToolResultEnvelope {
                         call_id: tc.call_id.clone(),
                         status: ToolResultStatus::Error,
@@ -245,6 +349,22 @@ pub fn spawn_fanout(
                     .await;
                 }
                 BusCallOutcome::PermissionDenied { error_code, .. } => {
+                    state.telemetry.emit(TelemetryDraft::new(
+                        trace_id,
+                        new_span_id(),
+                        Some(call_span_id),
+                        Some(job_id),
+                        Some(task.id.clone()),
+                        None,
+                        EventCategory::Security,
+                        EventType::McpPermissionDenied,
+                        Severity::Warn,
+                        serde_json::json!({
+                            "server_id": safe_server,
+                            "tool": safe_tool,
+                            "violation_code": error_code,
+                        }),
+                    ));
                     cancel.cancel();
                     let mut redis = state.redis.clone();
                     match claim_suspended_io(
@@ -277,6 +397,29 @@ pub fn spawn_fanout(
                     error_code,
                     message,
                 } => {
+                    let status = if error_code == "ERR_MCP_TIMEOUT" {
+                        "TIMEOUT"
+                    } else {
+                        "ERROR"
+                    };
+                    state.telemetry.emit(TelemetryDraft::new(
+                        trace_id,
+                        call_span_id,
+                        Some(parent_span_id),
+                        Some(job_id),
+                        Some(task.id.clone()),
+                        None,
+                        EventCategory::McpBus,
+                        EventType::McpCallCompleted,
+                        Severity::Error,
+                        serde_json::json!({
+                            "server_id": safe_server,
+                            "tool": safe_tool,
+                            "call_id": tc.call_id,
+                            "status": status,
+                            "spill_key": null,
+                        }),
+                    ));
                     cancel.cancel();
                     let mut redis = state.redis.clone();
                     match claim_suspended_io(
@@ -328,10 +471,13 @@ async fn build_ok_envelope(
     job_id: Uuid,
     task_id: &str,
     server: &str,
+    tool: &str,
     call_id: &str,
     content: Value,
     latency_ms: u64,
     spill_preview_bytes: usize,
+    trace_id: &str,
+    call_span_id: &str,
 ) -> ToolResultEnvelope {
     let serialized = serde_json::to_string(&content).unwrap_or_default();
     let byte_len = serialized.len();
@@ -358,7 +504,7 @@ async fn build_ok_envelope(
         .flatten()
         .unwrap_or(0);
 
-    if let Err(err) = cas_commit_artifact(
+    match cas_commit_artifact(
         &mut redis,
         &state.pg,
         job_id,
@@ -370,7 +516,75 @@ async fn build_ok_envelope(
     )
     .await
     {
-        warn!(%job_id, %task_id, %spill_key, error = %err, "failed to persist spilled MCP response");
+        Ok(silicore_mem::CasCommitOutcome::Committed { version }) => {
+            let is_ram = byte_len > L3_INLINE_MAX_BYTES;
+            let tier = if is_ram { "RAM" } else { "L3" };
+            let token_count = estimate_tokens(&serialized);
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.to_owned(),
+                new_span_id(),
+                Some(call_span_id.to_owned()),
+                Some(job_id),
+                Some(task_id.to_owned()),
+                None,
+                EventCategory::Memory,
+                EventType::L3CasCommitted,
+                Severity::Info,
+                serde_json::json!({
+                    "key": spill_key,
+                    "expected_version": cur_ver,
+                    "actual_version": version,
+                    "token_count": token_count,
+                    "byte_size": byte_len,
+                    "tier": tier,
+                }),
+            ));
+            if is_ram {
+                state.telemetry.emit(TelemetryDraft::new(
+                    trace_id.to_owned(),
+                    new_span_id(),
+                    Some(call_span_id.to_owned()),
+                    Some(job_id),
+                    Some(task_id.to_owned()),
+                    None,
+                    EventCategory::Memory,
+                    EventType::RamPagedOut,
+                    Severity::Info,
+                    serde_json::json!({
+                        "key": spill_key,
+                        "actual_version": version,
+                        "token_count": token_count,
+                        "byte_size": byte_len,
+                        "tier": "RAM",
+                    }),
+                ));
+            }
+            state.telemetry.emit(TelemetryDraft::new(
+                trace_id.to_owned(),
+                new_span_id(),
+                Some(call_span_id.to_owned()),
+                Some(job_id),
+                Some(task_id.to_owned()),
+                None,
+                EventCategory::McpBus,
+                EventType::McpResponseSpilled,
+                Severity::Info,
+                serde_json::json!({
+                    "server_id": sanitize_ident(server),
+                    "tool": sanitize_ident(tool),
+                    "call_id": call_id,
+                    "latency_ms": latency_ms,
+                    "status": "OK",
+                    "spill_key": spill_key,
+                }),
+            ));
+        }
+        Ok(silicore_mem::CasCommitOutcome::Conflict { actual_version }) => {
+            warn!(%job_id, %task_id, %spill_key, %actual_version, "CAS conflict persisting spilled MCP response");
+        }
+        Err(err) => {
+            warn!(%job_id, %task_id, %spill_key, error = %err, "failed to persist spilled MCP response");
+        }
     }
 
     let preview = utf8_safe_prefix(&serialized, spill_preview_bytes);
@@ -519,11 +733,39 @@ async fn record_and_maybe_resume(
         .unwrap_or(task.capability);
 
     let boosted_priority = task.priority.saturating_add(16);
-    let score = runq_score(boosted_priority, now_ms());
-    let _: () = redis
+    let ready_ts = now_ms();
+    let score = runq_score(boosted_priority, ready_ts);
+    let _: () = redis::pipe()
+        .atomic()
+        .hset(
+            task_state(job_id, &task.id),
+            "ready_at_ms",
+            ready_ts.to_string(),
+        )
         .zadd(run_queue(capability), &member, score)
+        .query_async(&mut redis)
         .await
         .unwrap_or(());
+
+    let (trace_id, root_span_id, _, _) = state.telemetry.job_trace(job_id);
+    state.telemetry.emit(TelemetryDraft::new(
+        trace_id,
+        new_span_id(),
+        Some(root_span_id),
+        Some(job_id),
+        Some(task.id.clone()),
+        None,
+        EventCategory::Scheduler,
+        EventType::TaskStateChanged,
+        Severity::Info,
+        serde_json::json!({
+            "from_state": "SUSPENDED_IO",
+            "to_state": "READY",
+            "capability": capability.as_str(),
+            "attempt": attempt.max(1),
+            "reason": "mcp_fanin_resumed",
+        }),
+    ));
 
     state.dispatch_notify.notify_waiters();
     debug!(
