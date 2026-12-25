@@ -462,32 +462,10 @@ pub async fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport, String>
             }
 
             // 1. Run Silicore trial with isolated worker pool matching workload spec.
+            // Pre-register long-lived core pools before starting the job timer (while keeping
+            // one-shot DAG planner compilation strictly inside `planner_start` per RFC-004 §4.1).
             let mut workers = Vec::new();
             let mut victim_worker_id = None;
-
-            let planner_start = Instant::now();
-            let plan_cfg = PlannerConfig {
-                goal: goal.clone(),
-                kernel_url: kernel_url.clone(),
-                base_url: base_url.clone(),
-                api_key: cfg.api_key.clone(),
-                model_id: cfg.reasoning_model.clone(),
-                max_tokens: 500_000,
-                max_wall_time_ms: 120_000,
-                max_cost_usd: 10.0,
-                initial_context: initial_context.clone(),
-                skip_discovery: true,
-                request_timeout_ms: 60_000,
-            };
-            let planned = compile_dag(&http, &plan_cfg)
-                .await
-                .map_err(|e| format!("{}: planner failed: {e}", workload.as_str()))?;
-            let planner_cost = compute_cost_usd(
-                planned.prompt_tokens,
-                planned.cached_tokens,
-                planned.completion_tokens,
-                &cfg.pricing.reasoning,
-            );
 
             match workload {
                 WorkloadId::B1 => {
@@ -577,6 +555,35 @@ pub async fn run_benchmark(cfg: &BenchConfig) -> Result<BenchmarkReport, String>
                         .await?,
                     );
                 }
+                WorkloadId::B4 => {}
+            }
+
+            let planner_start = Instant::now();
+            let plan_cfg = PlannerConfig {
+                goal: goal.clone(),
+                kernel_url: kernel_url.clone(),
+                base_url: base_url.clone(),
+                api_key: cfg.api_key.clone(),
+                model_id: cfg.reasoning_model.clone(),
+                max_tokens: 500_000,
+                max_wall_time_ms: 120_000,
+                max_cost_usd: 10.0,
+                initial_context: initial_context.clone(),
+                skip_discovery: true,
+                request_timeout_ms: 60_000,
+            };
+            let planned = compile_dag(&http, &plan_cfg)
+                .await
+                .map_err(|e| format!("{}: planner failed: {e}", workload.as_str()))?;
+            let planner_cost = compute_cost_usd(
+                planned.prompt_tokens,
+                planned.cached_tokens,
+                planned.completion_tokens,
+                &cfg.pricing.reasoning,
+            );
+
+            match workload {
+                WorkloadId::B1 | WorkloadId::B2 | WorkloadId::B3 => {}
                 WorkloadId::B4 => {
                     let claimed = Arc::new(Notify::new());
                     let victim = BenchWorkerHandle::spawn(BenchWorkerConfig {

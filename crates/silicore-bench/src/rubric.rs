@@ -146,7 +146,7 @@ pub fn b2_fixtures() -> (Vec<B2IoFixture>, Vec<B2FastFixture>) {
     let io_items: Vec<B2IoFixture> = (1..=8)
         .map(|i| B2IoFixture {
             id: format!("io_{i:02}"),
-            delay_ms: 2000 + ((i - 1) * 50) as u64,
+            delay_ms: 2800 + ((i - 1) * 50) as u64,
             text: format!("b2-mcp-payload-{i:02}-verified"),
         })
         .collect();

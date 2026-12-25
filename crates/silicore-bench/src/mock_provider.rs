@@ -251,9 +251,9 @@ async fn chat_completions_handler(
     let is_reasoning = model == state.reasoning_model || model.contains("reasoning");
     let delay_ms = if user_msg.contains("[B2_FAST]") {
         // Identical pure-compute duration applied to both silicore and baseline on B2.
-        950
+        1400
     } else if is_reasoning {
-        120 + (completion_tokens as f64 * 0.4) as u64
+        180 + (completion_tokens as f64 * 0.4) as u64
     } else {
         40 + (completion_tokens as f64 * 0.15) as u64
     };
